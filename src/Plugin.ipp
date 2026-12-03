@@ -129,7 +129,7 @@ class JournalPanel : public zCView {
     Box bounds, close, list, reading, listTrack, textTrack;
     int tab = Current, selected = 0, listTop = 0, textTop = 0;
     int listRows = 0, textRows = 0, line = 0, inset = 0;
-    bool cyrillic = false, dirty = true;
+    bool cyrillic = false, dirty = true, closeHovered = false;
     std::string calendar;
 
     std::string Label(const wchar_t* ru, const char* en) const {
@@ -237,14 +237,14 @@ class JournalPanel : public zCView {
         const int x = bounds.x + inset;
         const int y = bounds.y + inset / 2;
         const int right = bounds.Right() - inset;
-        close = {right - Width("Esc") - 12, y, Width("Esc") + 12, line};
+        const int closeWidth = line + 8;
+        close = {right - closeWidth, y, closeWidth, line};
         const auto title = Label(L"ЖУРНАЛ ЗАДАНИЙ", "QUEST JOURNAL");
         Text(x, y, title, close.x - x, bronze);
         const int available = close.x - x - Width(title) - 18;
         if (!calendar.empty() && Width(calendar) <= available) {
             Text(close.x - Width(calendar) - 12, y, calendar, available, muted);
         }
-        Text(right - Width("Esc"), y, "Esc", Width("Esc"), bronze);
 
         const std::array<std::string, CategoryCount> titles{
             Label(L"Текущие", "Active"), Label(L"Завершенные", "Completed"),
@@ -376,6 +376,19 @@ class JournalPanel : public zCView {
         solid.Blit();
     }
 
+    void DrawCloseButton() {
+        const auto ink = closeHovered ? bright : bronze;
+        const int size = std::clamp(close.height * 2 / 3, 8, 20);
+        const int stroke = size >= 11 ? 2 : 1;
+        const int x = close.x + (close.width - size) / 2;
+        const int y = close.y + (close.height - size) / 2;
+        const int diagonal = size - stroke;
+        for (int i = 0; i <= diagonal; ++i) {
+            DrawSolid({x + i, y + i, stroke, stroke}, ink);
+            DrawSolid({x + diagonal - i, y + i, stroke, stroke}, ink);
+        }
+    }
+
 public:
     JournalPanel() : zCView(0, 0, 8192, 8192) {
         InitSprite(*this, "G2NRQ_PANEL.TGA", 248);
@@ -435,6 +448,7 @@ public:
     }
 
     bool CloseAt(POINT p) const { return close.Hit(p); }
+    void UpdateHover(std::optional<POINT> p) { closeHovered = p && CloseAt(*p); }
 
     void Click(POINT p) {
         for (int i = 0; i < CategoryCount; ++i) {
@@ -486,6 +500,7 @@ public:
         zrenderer->SetAlphaBlendSource(zRND_ALPHA_SOURCE_MATERIAL);
         zCView::Blit();
         for (const auto& [box, ink] : marks) DrawSolid(box, ink);
+        DrawCloseButton();
         zrenderer->SetAlphaBlendSource(source);
     }
 
@@ -594,14 +609,16 @@ public:
             ready = panel.Open(menu);
         }
         if (!ready || !panel.Update()) return false;
+        POINT position{};
+        const auto point = cursorActive && HasFocus(window) && GetCursorPos(&position)
+            ? ScreenPoint(client, position) : std::nullopt;
+        panel.UpdateHover(point);
         panel.DrawItems();
-        if (cursorActive && HasFocus(window)) {
+        if (point) {
             CURSORINFO systemCursor{};
             systemCursor.cbSize = sizeof(systemCursor);
-            POINT position{};
-            if ((!GetCursorInfo(&systemCursor) || !(systemCursor.flags & CURSOR_SHOWING) || !systemCursor.hCursor)
-                && GetCursorPos(&position)) {
-                if (const auto p = ScreenPoint(client, position)) panel.DrawFallbackCursor(*p);
+            if (!GetCursorInfo(&systemCursor) || !(systemCursor.flags & CURSOR_SHOWING) || !systemCursor.hCursor) {
+                panel.DrawFallbackCursor(*point);
             }
         }
         return true;
