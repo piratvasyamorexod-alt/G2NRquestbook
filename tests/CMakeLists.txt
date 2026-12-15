@@ -14,3 +14,7 @@ add_test(NAME mouse-input COMMAND mouse-input)
 add_executable(log-recency log_recency.cpp)
 target_compile_features(log-recency PRIVATE cxx_std_17)
 add_test(NAME log-recency COMMAND log-recency)
+
+add_executable(mouse-direct-input mouse_direct_input.cpp)
+target_compile_features(mouse-direct-input PRIVATE cxx_std_17)
+add_test(NAME mouse-direct-input COMMAND mouse-direct-input)

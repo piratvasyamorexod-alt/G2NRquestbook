@@ -1,6 +1,7 @@
 ﻿#include "log_list.hpp"
 #include "log_recency.hpp"
 #include "mouse_win32.hpp"
+#include "mouse_direct_input.hpp"
 
 #include <array>
 #include <cstdio>
@@ -578,7 +579,7 @@ public:
             restoreEngineMouse = zinput->GetDeviceEnabled(zINPUT_MOUSE) != 0;
             if (restoreEngineMouse) {
                 zinput->SetDeviceEnabled(zINPUT_MOUSE, FALSE);
-                ApplyMouseAcquisition();
+                if (!G2NRMouse::ReleaseGothicMouse()) ApplyMouseAcquisition();
             }
             cursor.Enter(window, client, std::exchange(centerOnOpen, false));
             leftHeld = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
