@@ -25,7 +25,7 @@ Check "Failed to select pinned Union template"
 git -C $template submodule update --init --recursive
 Check "Failed to fetch Union dependencies"
 
-foreach ($source in @("Plugin.ipp", "log_recency.hpp", "log_list.hpp", "mouse_win32.hpp", "mouse_direct_input.hpp", "quest_cursor.rc", "quest_cursor.cur")) {
+foreach ($source in @("Plugin.ipp", "archolos_text.hpp", "log_recency.hpp", "log_list.hpp", "mouse_win32.hpp", "mouse_direct_input.hpp", "quest_cursor.rc", "quest_cursor.cur")) {
     Copy-Item (Join-Path $root "src/$source") (Join-Path $template "src/$source") -Force
 }
 $textureDir = Join-Path $template "vdf/_Work/Data/Textures/_Compiled"

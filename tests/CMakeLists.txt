@@ -18,3 +18,7 @@ add_test(NAME log-recency COMMAND log-recency)
 add_executable(mouse-direct-input mouse_direct_input.cpp)
 target_compile_features(mouse-direct-input PRIVATE cxx_std_17)
 add_test(NAME mouse-direct-input COMMAND mouse-direct-input)
+
+add_executable(archolos-text archolos_text.cpp)
+target_compile_features(archolos-text PRIVATE cxx_std_17)
+add_test(NAME archolos-text COMMAND archolos-text)

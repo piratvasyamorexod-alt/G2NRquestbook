@@ -1,4 +1,5 @@
 ﻿#include "log_list.hpp"
+#include "archolos_text.hpp"
 #include "log_recency.hpp"
 #include "mouse_win32.hpp"
 #include "mouse_direct_input.hpp"
@@ -210,7 +211,7 @@ class JournalPanel : public zCView {
             if (!available[i]) continue;
             const auto& items = source->m_list;
             for (int j = 0; j < items.GetNumInList(); ++j) {
-                topics[i].push_back({nullptr, items[j].title.ToChar(), {}, items[j].content.ToChar()});
+                topics[i].push_back({nullptr, items[j].title.ToChar(), {}, QuestBook::DecodeNativeLines(items[j].content.ToChar())});
             }
         }
         completedBounties = (std::max)(0, ScriptInteger("BOUNTYLOGCOMPLETEDCOUNT").value_or(0));
@@ -595,7 +596,7 @@ public:
         global->SetValue(selected, 0);
         parser->CallFunc(function);
         nativeTitle = MenuText(menu, section.title);
-        nativeDetails = MenuText(menu, section.details);
+        nativeDetails = QuestBook::DecodeNativeLines(MenuText(menu, section.details));
         auto image = ViewerTexture(menu, section.image);
         auto background = tab == Bounties ? ViewerTexture(menu, section.back) : std::string{};
         global->SetValue(previous, 0);
