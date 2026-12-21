@@ -80,12 +80,22 @@ std::optional<POINT> ScreenPoint(const RECT& client, std::optional<POINT> point)
     };
 }
 
-std::string MenuText(zCMenu& menu, const char* id) {
+zCMenuItem* FindMenuItem(zCMenu& menu, const char* id) {
     for (int i = 0; i < menu.m_listItems.GetNumInList(); ++i) {
         auto* item = menu.m_listItems[i];
-        if (item && !std::strcmp(item->GetName().ToChar(), id)) return item->GetText(0).ToChar();
+        if (item && !std::strcmp(item->GetName().ToChar(), id)) return item;
     }
+    return nullptr;
+}
+
+std::string MenuText(zCMenu& menu, const char* id) {
+    if (auto* item = FindMenuItem(menu, id)) return item->GetText(0).ToChar();
     return {};
+}
+
+bool HasArcholosJournal(zCMenu& menu) {
+    return FindMenuItem(menu, "MENU_ITEM_SEL_BESTIARY")
+        && FindMenuItem(menu, "MENU_ITEM_SEL_BOUNTYLOG");
 }
 
 std::string Russian(const wchar_t* text) {
@@ -127,10 +137,10 @@ class JournalPanel : public zCView {
     std::vector<std::string> entryLines;
     std::vector<std::pair<Box, unsigned long>> marks;
     std::array<Box, CategoryCount> tabs;
-    Box bounds, close, list, reading, listTrack, textTrack;
+    Box bounds, close, list, reading, listTrack, textTrack, nativeButton;
     int tab = Current, selected = 0, listTop = 0, textTop = 0;
     int listRows = 0, textRows = 0, line = 0, inset = 0;
-    bool cyrillic = false, dirty = true, closeHovered = false;
+    bool cyrillic = false, dirty = true, closeHovered = false, archolos = false;
     std::string calendar;
 
     std::string Label(const wchar_t* ru, const char* en) const {
@@ -281,8 +291,16 @@ class JournalPanel : public zCView {
 
         AddRule({split, startY, 1, footer - startY - 6});
         AddRule({x, footer - 5, right - x, 1});
+        nativeButton = {};
+        if (archolos) {
+            const auto shortcut = Label(L"Бестиарий / награды (F6)", "Bestiary / Bounties (F6)");
+            const int shortcutWidth = (std::min)(Width(shortcut) + 10, (right - x) / 2);
+            nativeButton = {right - shortcutWidth, footer - 2, shortcutWidth, line + 2};
+            AddRule({nativeButton.x, nativeButton.Bottom(), nativeButton.width, 1});
+            Text(nativeButton.x + 3, footer, shortcut, nativeButton.width - 6, bronze);
+        }
         Text(x, footer, Label(L"Стрелки — выбор   PgUp/PgDn — текст", "Arrows: select   PgUp/PgDn: read"),
-             right - x, muted);
+             (archolos ? nativeButton.x - 6 : right) - x, muted);
         const int listRight = split - 9;
         Text(x, startY, Label(L"Записи", "Entries") + "  " + std::to_string(count), listRight - x, bronze);
         list = {x, startY + line, listRight - x, footer - startY - line - 7};
@@ -395,7 +413,8 @@ public:
         InitSprite(pointer, "G2NRQ_CURSOR.TGA");
     }
 
-    bool Open(oCMenu_Log& menu) {
+    bool Open(oCMenu_Log& menu, bool useArcholosMode) {
+        archolos = useArcholosMode;
         if (!backTex || !screen->GetFont()) return false;
         SetFont(screen->GetFont());
         cyrillic = HasCyrillicCaption(menu);
@@ -447,6 +466,7 @@ public:
     }
 
     bool CloseAt(POINT p) const { return close.Hit(p); }
+    bool NativeAt(POINT p) const { return archolos && nativeButton.Hit(p); }
     void UpdateHover(std::optional<POINT> p) { closeHovered = p && CloseAt(*p); }
 
     void Click(POINT p) {
@@ -528,6 +548,7 @@ class JournalSession {
     bool cursorActive = false, restoreEngineMouse = false, centerOnOpen = true;
     bool listening = false, leftHeld = false, rightHeld = false;
     bool initialized = false, ready = false, closing = false;
+    bool archolos = false, nativeMode = false, toggleHeld = false;
 
     void RestoreMouse() {
         if (!std::exchange(cursorActive, false)) return;
@@ -536,6 +557,15 @@ class JournalSession {
             && !zinput->GetDeviceEnabled(zINPUT_MOUSE)) {
             zinput->SetDeviceEnabled(zINPUT_MOUSE, TRUE);
             ApplyMouseAcquisition();
+        }
+    }
+
+    void ToggleNative() {
+        nativeMode = !nativeMode;
+        if (nativeMode) {
+            RestoreMouse();
+            input.Stop();
+            listening = false;
         }
     }
 
@@ -558,6 +588,8 @@ public:
 
     bool HandleKey(oCMenu_Log* owner, int key) {
         if (owner != &menu || !ready || zCMenu::GetActive() != &menu) return false;
+        if (archolos && key == KEY_F6) return true; // polled once per press in BeforeFrame
+        if (nativeMode) return false;
         if (key == KEY_ESCAPE || (zinput && zinput->GetFirstBindedLogicalKey(key) == zLOGICKEY_SCREEN_LOG)) {
             closing = true;
             input.Discard();
@@ -568,6 +600,12 @@ public:
 
     void BeforeFrame(zCMenu* owner) {
         if (owner != &menu || zCMenu::GetActive() != &menu || !ready) return;
+        if (archolos) {
+            const bool down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+            const bool pressed = !std::exchange(toggleHeld, down) && down;
+            if (pressed && !closing && menu.m_exitState == zCMenu::NONE && HasFocus(window)) ToggleNative();
+            if (nativeMode) return;
+        }
         if (input.TakeFocusLoss() || !HasFocus(window)) {
             RestoreMouse();
             input.Discard();
@@ -593,6 +631,10 @@ public:
             menu.HandleEvent(KEY_ESCAPE);
             return;
         }
+        if (click && panel.NativeAt(*click)) {
+            ToggleNative();
+            return;
+        }
         if (click) panel.Click(*click);
         if (const auto wheel = ScreenPoint(client, events.wheelPosition); wheel && events.wheel) {
             panel.Wheel(*wheel, events.wheel);
@@ -600,12 +642,14 @@ public:
     }
 
     bool ReplaceDraw(zCView* native) {
-        if (native != menu.m_pWindow) return false;
+        if (native != menu.m_pWindow || nativeMode) return false;
         if (ready && (closing || menu.m_exitState == zCMenu::BACK)) return true;
         if (zCMenu::GetActive() != &menu || !menu.m_screenInitDone) return false;
         if (!initialized) {
             initialized = true;
-            ready = panel.Open(menu);
+            archolos = HasArcholosJournal(menu);
+            if (archolos) toggleHeld = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+            ready = panel.Open(menu, archolos);
         }
         if (!ready || !panel.Update()) return false;
         POINT position{};
