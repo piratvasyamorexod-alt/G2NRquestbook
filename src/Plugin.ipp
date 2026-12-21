@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -39,9 +40,11 @@ struct Topic {
     const oCLogTopic* id;
     std::string title;
     QuestBook::Activity activity;
+    std::string nativeText;
 };
 
-enum Category { Current, Done, Failed, Notes, CategoryCount };
+enum Category { Current, Done, Failed, Notes, Bestiary, Bounties, CategoryCount };
+constexpr int ClassicCategoryCount = Bestiary;
 using Topics = std::array<std::vector<Topic>, CategoryCount>;
 
 QuestBook::Recency recency;
@@ -107,6 +110,58 @@ std::string Russian(const wchar_t* text) {
     return bytes;
 }
 
+struct NativeSection {
+    const char* list;
+    const char* unlock;
+    const char* selected;
+    const char* update;
+    const char* title;
+    const char* details;
+    const char* image;
+    const char* back;
+};
+
+constexpr NativeSection bestiarySection{
+    "MENU_ITEM_LIST_BESTIARY", "BESTIARYUNLOCKED", "BESTIARY_SELECTEDITEMID",
+    "BESTIARY_UPDATESELECTEDITEM", "MENU_ITEM_BESTIARY_CONTENT_VIEWER_TITLE",
+    "MENU_ITEM_BESTIARY_CONTENT_VIEWER_DETAILS", "MENU_ITEM_BESTIARY_CONTENT_VIEWER_IMAGE",
+    "MENU_ITEM_BESTIARY_CONTENT_VIEWER_BACK"
+};
+constexpr NativeSection bountySection{
+    "MENU_ITEM_LIST_BOUNTYLOG", "BOUNTYLOGUNLOCKED", "BOUNTYLOG_SELECTEDITEMID",
+    "BOUNTYLOG_UPDATESELECTEDITEM", "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_TITLE",
+    "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_DETAILS", "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_IMAGE",
+    "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_BACK"
+};
+
+const NativeSection& SectionFor(int tab) { return tab == Bestiary ? bestiarySection : bountySection; }
+
+zCMenuItemList* FindNativeList(zCMenu& menu, const NativeSection& section) {
+    auto* item = FindMenuItem(menu, section.list);
+    if (!item || item->GetType() != MENU_ITEM_LISTBOX) return nullptr;
+    return static_cast<zCMenuItemList*>(item);
+}
+
+zCPar_Symbol* FindInteger(const char* name) {
+    auto* symbol = parser ? parser->GetSymbol(zSTRING(name)) : nullptr;
+    // Daedalus type 2 is INT; the Archolos globals are scalars.
+    return symbol && symbol->type == 2 && symbol->ele == 1 ? symbol : nullptr;
+}
+
+std::optional<int> ScriptInteger(const char* name) {
+    auto* symbol = FindInteger(name);
+    if (!symbol) return {};
+    int value = 0;
+    symbol->GetValue(value, 0);
+    return value;
+}
+
+std::string ViewerTexture(zCMenu& menu, const char* id) {
+    auto* item = FindMenuItem(menu, id);
+    if (!item || !item->backTex) return {};
+    return item->backTex->GetObjectName().ToChar();
+}
+
 bool HasCyrillicCaption(zCMenu& menu) {
     const auto caption = MenuText(menu, "MENU_ITEM_SEL_MISSIONS_ACT");
     return std::count_if(caption.begin(), caption.end(), [](unsigned char c) { return c >= 0xC0; }) >= 4;
@@ -137,7 +192,45 @@ class JournalPanel : public zCView {
     std::vector<std::string> entryLines;
     std::vector<std::pair<Box, unsigned long>> marks;
     std::array<Box, CategoryCount> tabs;
-    Box bounds, close, list, reading, listTrack, textTrack, nativeButton;
+    Box bounds, close, list, reading, listTrack, textTrack, cardRect;
+    std::array<bool, CategoryCount> available{};
+    std::unique_ptr<zCView> cardImage, cardBack;
+    std::string nativeTitle, nativeDetails;
+    bool cardPending = false;
+    int completedBounties = 0;
+
+    int TabCount() const { return archolos ? CategoryCount : ClassicCategoryCount; }
+    bool NativeTab() const { return archolos && tab >= ClassicCategoryCount; }
+
+    void ReadNativeTopics(zCMenu& menu) {
+        for (int i = ClassicCategoryCount; i < CategoryCount; ++i) {
+            const auto& section = SectionFor(i);
+            auto* source = FindNativeList(menu, section);
+            available[i] = source && ScriptInteger(section.unlock).value_or(0) != 0;
+            if (!available[i]) continue;
+            const auto& items = source->m_list;
+            for (int j = 0; j < items.GetNumInList(); ++j) {
+                topics[i].push_back({nullptr, items[j].title.ToChar(), {}, items[j].content.ToChar()});
+            }
+        }
+        completedBounties = (std::max)(0, ScriptInteger("BOUNTYLOGCOMPLETEDCOUNT").value_or(0));
+    }
+
+    void QueueCard() {
+        nativeTitle.clear();
+        nativeDetails.clear();
+        cardImage.reset();
+        cardBack.reset();
+        cardPending = NativeTab() && !topics[tab].empty();
+    }
+
+    static std::unique_ptr<zCView> CardTexture(const std::string& texture) {
+        if (texture.empty()) return {};
+        auto view = std::make_unique<zCView>(0, 0, 8, 8);
+        InitSprite(*view, texture.c_str());
+        if (!view->backTex) return {};
+        return view;
+    }
     int tab = Current, selected = 0, listTop = 0, textTop = 0;
     int listRows = 0, textRows = 0, line = 0, inset = 0;
     bool cyrillic = false, dirty = true, closeHovered = false, archolos = false;
@@ -230,6 +323,14 @@ class JournalPanel : public zCView {
         entryLines.clear();
         const auto& items = topics[tab];
         if (items.empty()) return;
+        if (NativeTab()) {
+            if (!nativeDetails.empty()) entryLines = Wrap(nativeDetails, reading.width);
+            auto description = Wrap(items[selected].nativeText, reading.width);
+            if (!entryLines.empty() && !description.empty()) entryLines.emplace_back();
+            entryLines.insert(entryLines.end(), std::make_move_iterator(description.begin()),
+                              std::make_move_iterator(description.end()));
+            return;
+        }
         const auto& log = items[selected].id->m_lstEntries;
         for (auto* node = log.GetNextInList(); node; node = node->GetNextInList()) {
             const auto* entry = node->GetData();
@@ -257,13 +358,14 @@ class JournalPanel : public zCView {
 
         const std::array<std::string, CategoryCount> titles{
             Label(L"Текущие", "Active"), Label(L"Завершенные", "Completed"),
-            Label(L"Проваленные", "Failed"), Label(L"Заметки", "Notes")
+            Label(L"Проваленные", "Failed"), Label(L"Заметки", "Notes"),
+            Label(L"Бестиарий", "Bestiary"), Label(L"Розыск", "Bounties")
         };
         const int tabY = y + line + 4;
         AddRule({x, tabY + line - 1, right - x, 1});
-        for (int i = 0; i < CategoryCount; ++i) {
-            const int tabLeft = x + (right - x) * i / CategoryCount;
-            const int tabRight = x + (right - x) * (i + 1) / CategoryCount;
+        for (int i = 0; i < TabCount(); ++i) {
+            const int tabLeft = x + (right - x) * i / TabCount();
+            const int tabRight = x + (right - x) * (i + 1) / TabCount();
             tabs[i] = {tabLeft, tabY, tabRight - tabLeft, line};
             auto label = titles[i];
             const auto unread = std::count_if(topics[i].begin(), topics[i].end(),
@@ -273,7 +375,8 @@ class JournalPanel : public zCView {
                 if (Width(withCount) < tabs[i].width - 8) label = withCount;
             }
             const int pad = (std::max)(4, (tabs[i].width - Width(label)) / 2);
-            Text(tabLeft + pad, tabY, label, tabs[i].width - pad - 4, i == tab ? bright : bronze);
+            Text(tabLeft + pad, tabY, label, tabs[i].width - pad - 4,
+                 i == tab ? bright : this->available[i] ? bronze : muted);
             if (i == tab) AddRule({tabLeft + 5, tabY + line - 2, tabs[i].width - 10, 2}, bronze);
         }
     }
@@ -291,18 +394,15 @@ class JournalPanel : public zCView {
 
         AddRule({split, startY, 1, footer - startY - 6});
         AddRule({x, footer - 5, right - x, 1});
-        nativeButton = {};
-        if (archolos) {
-            const auto shortcut = Label(L"Бестиарий / награды (F6)", "Bestiary / Bounties (F6)");
-            const int shortcutWidth = (std::min)(Width(shortcut) + 10, (right - x) / 2);
-            nativeButton = {right - shortcutWidth, footer - 2, shortcutWidth, line + 2};
-            AddRule({nativeButton.x, nativeButton.Bottom(), nativeButton.width, 1});
-            Text(nativeButton.x + 3, footer, shortcut, nativeButton.width - 6, bronze);
-        }
         Text(x, footer, Label(L"Стрелки — выбор   PgUp/PgDn — текст", "Arrows: select   PgUp/PgDn: read"),
-             (archolos ? nativeButton.x - 6 : right) - x, muted);
+             right - x, muted);
+        cardRect = {};
         const int listRight = split - 9;
-        Text(x, startY, Label(L"Записи", "Entries") + "  " + std::to_string(count), listRight - x, bronze);
+        auto countLabel = Label(L"Записи", "Entries") + "  " + std::to_string(count);
+        if (tab == Bounties && available[tab]) {
+            countLabel += Label(L"   Выполнено: ", "   Completed: ") + std::to_string(completedBounties);
+        }
+        Text(x, startY, countLabel, listRight - x, bronze);
         list = {x, startY + line, listRight - x, footer - startY - line - 7};
         listRows = (std::max)(0, list.height / line);
         listTrack = {list.Right() - 9, list.y, 9, listRows * line};
@@ -311,7 +411,8 @@ class JournalPanel : public zCView {
         textRows = 0;
         textTrack = {};
         if (items.empty()) {
-            Text(x, list.y, Label(L"В разделе пока нет записей", "No entries in this section"), list.width, muted);
+            Text(x, list.y, available[tab] ? Label(L"В разделе пока нет записей", "No entries in this section")
+                                            : Label(L"Раздел ещё не открыт", "Section not unlocked yet"), list.width, muted);
             return;
         }
         listTop = std::clamp(listTop, 0, (std::max)(0, count - listRows));
@@ -323,7 +424,7 @@ class JournalPanel : public zCView {
             Text(x, y, items[i].title, list.width - 28, i == selected ? bright : paper);
         }
 
-        const auto heading = Wrap(items[selected].title, reading.width);
+        const auto heading = Wrap(nativeTitle.empty() ? items[selected].title : nativeTitle, reading.width);
         const int maxTitle = (std::min)(3, (std::max)(1, reading.height / line - 1));
         int y = startY;
         for (std::size_t i = 0; i < heading.size() && i < static_cast<std::size_t>(maxTitle); ++i) {
@@ -332,6 +433,15 @@ class JournalPanel : public zCView {
         }
         AddRule({bodyX, y, reading.width, 1});
         y += 6;
+        if (NativeTab() && (cardImage || cardBack)) {
+            const int remaining = reading.Bottom() - y;
+            const int cardHeight = (std::min)(remaining / 3, 5 * line);
+            if (cardHeight >= line) {
+                const int cardWidth = (std::min)(reading.width, cardHeight * (tab == Bounties ? 4 : 2) / 2);
+                cardRect = {reading.x + (reading.width - cardWidth) / 2, y, cardWidth, cardHeight};
+                y += cardHeight + 5;
+            }
+        }
         textRows = (std::max)(0, (reading.Bottom() - y) / line);
         const int entries = static_cast<int>(entryLines.size());
         textTop = std::clamp(textTop, 0, (std::max)(0, entries - textRows));
@@ -353,6 +463,7 @@ class JournalPanel : public zCView {
         if (next != selected) {
             selected = next;
             textTop = 0;
+            QueueCard();
             ReflowText();
         }
         if (acknowledge && items[selected].activity.unread) {
@@ -369,6 +480,7 @@ class JournalPanel : public zCView {
         if (tab == next) return;
         tab = next;
         selected = listTop = textTop = 0;
+        QueueCard();
         ReflowText();
         dirty = true;
     }
@@ -419,6 +531,8 @@ public:
         SetFont(screen->GetFont());
         cyrillic = HasCyrillicCaption(menu);
         topics = ReadTopics();
+        available.fill(true);
+        if (archolos) ReadNativeTopics(menu);
         std::uint64_t newest = 0;
         const auto selectNewest = [&](int end) {
             for (int i = 0; i < end; ++i) {
@@ -430,7 +544,7 @@ public:
             }
         };
         selectNewest(Notes);
-        if (!newest) selectNewest(CategoryCount);
+        if (!newest) selectNewest(ClassicCategoryCount);
         if (ogame && ogame->GetWorldTimer()) {
             int day = 0, hour = 0, minute = 0;
             ogame->GetTime(day, hour, minute);
@@ -466,11 +580,38 @@ public:
     }
 
     bool CloseAt(POINT p) const { return close.Hit(p); }
-    bool NativeAt(POINT p) const { return archolos && nativeButton.Hit(p); }
+    void UpdateNativeCard(zCMenu& menu) {
+        if (!std::exchange(cardPending, false) || !NativeTab()) return;
+        const auto& section = SectionFor(tab);
+        auto* source = FindNativeList(menu, section);
+        auto* global = FindInteger(section.selected);
+        if (!source || !global || selected < 0 || selected >= source->m_list.GetNumInList()) return;
+        const int function = parser->GetIndex(zSTRING(section.update));
+        auto* symbol = function >= 0 ? parser->GetSymbol(function) : nullptr;
+        if (!symbol || symbol->type != 5 || symbol->ele != 0) return; // no-argument script function
+
+        int previous = 0;
+        global->GetValue(previous, 0);
+        global->SetValue(selected, 0);
+        parser->CallFunc(function);
+        nativeTitle = MenuText(menu, section.title);
+        nativeDetails = MenuText(menu, section.details);
+        auto image = ViewerTexture(menu, section.image);
+        auto background = tab == Bounties ? ViewerTexture(menu, section.back) : std::string{};
+        global->SetValue(previous, 0);
+        if (previous != selected && previous >= 0 && previous < source->m_list.GetNumInList()) {
+            parser->CallFunc(function);
+        }
+
+        cardImage = CardTexture(image);
+        cardBack = CardTexture(background);
+        ReflowText();
+        dirty = true;
+    }
     void UpdateHover(std::optional<POINT> p) { closeHovered = p && CloseAt(*p); }
 
     void Click(POINT p) {
-        for (int i = 0; i < CategoryCount; ++i) {
+        for (int i = 0; i < TabCount(); ++i) {
             if (tabs[i].Hit(p)) {
                 SelectTab(i);
                 return;
@@ -495,9 +636,9 @@ public:
 
     bool Key(int key) {
         switch (key) {
-        case KEY_LEFT: SelectTab((tab + CategoryCount - 1) % CategoryCount); break;
+        case KEY_LEFT: SelectTab((tab + TabCount() - 1) % TabCount()); break;
         case KEY_RIGHT:
-        case KEY_TAB: SelectTab((tab + 1) % CategoryCount); break;
+        case KEY_TAB: SelectTab((tab + 1) % TabCount()); break;
         case KEY_UP: SelectTopic(selected - 1, true); break;
         case KEY_DOWN: SelectTopic(selected + 1, true); break;
         case KEY_HOME: SelectTopic(0, true); break;
@@ -518,6 +659,22 @@ public:
         const auto source = zrenderer->GetAlphaBlendSource();
         zrenderer->SetAlphaBlendSource(zRND_ALPHA_SOURCE_MATERIAL);
         zCView::Blit();
+        if (cardRect.width > 0) {
+            if (cardBack) {
+                Place(*cardBack, cardRect);
+                cardBack->Blit();
+            }
+            if (cardImage) {
+                const auto info = cardImage->backTex->GetTextureInfo();
+                const int width = info.sizeX > 0 && info.sizeY > 0
+                    ? (std::min)(cardRect.width, MulDiv(cardRect.height, info.sizeX, info.sizeY)) : cardRect.width;
+                const int height = info.sizeX > 0 && info.sizeY > 0
+                    ? (std::min)(cardRect.height, MulDiv(width, info.sizeY, info.sizeX)) : cardRect.height;
+                Place(*cardImage, {cardRect.x + (cardRect.width - width) / 2,
+                                  cardRect.y + (cardRect.height - height) / 2, width, height});
+                cardImage->Blit();
+            }
+        }
         for (const auto& [box, ink] : marks) DrawSolid(box, ink);
         DrawCloseButton();
         zrenderer->SetAlphaBlendSource(source);
@@ -631,11 +788,8 @@ public:
             menu.HandleEvent(KEY_ESCAPE);
             return;
         }
-        if (click && panel.NativeAt(*click)) {
-            ToggleNative();
-            return;
-        }
         if (click) panel.Click(*click);
+        if (archolos) panel.UpdateNativeCard(menu);
         if (const auto wheel = ScreenPoint(client, events.wheelPosition); wheel && events.wheel) {
             panel.Wheel(*wheel, events.wheel);
         }
