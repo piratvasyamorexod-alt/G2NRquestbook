@@ -27,3 +27,7 @@ add_executable(native-snapshot native_snapshot.cpp)
 target_compile_features(native-snapshot PRIVATE cxx_std_17)
 add_test(NAME native-snapshot COMMAND native-snapshot)
 add_test(NAME no-native-vm-hook COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/no_native_vm_hook.cmake)
+
+add_executable(journal-input journal_input.cpp)
+target_compile_features(journal-input PRIVATE cxx_std_17)
+add_test(NAME journal-input COMMAND journal-input)

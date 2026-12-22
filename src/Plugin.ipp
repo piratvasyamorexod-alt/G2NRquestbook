@@ -1,4 +1,5 @@
 ﻿#include "log_list.hpp"
+#include "journal_input.hpp"
 #include "archolos_text.hpp"
 #include "log_recency.hpp"
 #include "native_snapshot.hpp"
@@ -1062,7 +1063,7 @@ class JournalSession {
     RECT client{};
     bool cursorActive = false, restoreEngineMouse = false, centerOnOpen = true;
     bool listening = false, leftHeld = false, rightHeld = false;
-    bool initialized = false, ready = false, closing = false;
+    bool initialized = false, ready = false;
     bool archolos = false, nativeMode = false, toggleHeld = false;
 
     void RestoreMouse() {
@@ -1084,6 +1085,11 @@ class JournalSession {
         }
     }
 
+    static bool FirstBindingIsJournal(int key) {
+        return zinput && key > 0 && key <= 0xFFFF
+            && zinput->GetFirstBindedLogicalKey(static_cast<unsigned short>(key)) == zLOGICKEY_SCREEN_LOG;
+    }
+
     std::optional<POINT> ClickAt(std::optional<POINT> event, int button, bool& held) {
         const bool down = (GetAsyncKeyState(button) & 0x8000) != 0;
         const bool pressed = !std::exchange(held, down) && down;
@@ -1103,15 +1109,16 @@ public:
 
     bool HandleKey(oCMenu_Log* owner, int key) {
         if (owner != &menu || !ready || zCMenu::GetActive() != &menu) return false;
-        if (archolos && key == KEY_F6) return true; // polled once per press in BeforeFrame
-        if (nativeMode) return false;
-        if (key == KEY_ESCAPE || (zinput && key > 0 && key <= 0xFFFF
-            && zinput->IsBinded(zLOGICKEY_SCREEN_LOG, static_cast<unsigned short>(key)))) {
-            closing = true;
+        using QuestBook::JournalInput::Route;
+        const auto route = QuestBook::JournalInput::RouteKey(key == KEY_ESCAPE, FirstBindingIsJournal(key),
+                                                            archolos, key == KEY_F6, nativeMode);
+        if (route == Route::NativeClose) {
             input.Discard();
+            // The engine owns m_exitState. An unaccepted key must never hide the journal.
             return false;
         }
-        return closing || panel.Key(key);
+        if (route == Route::HiddenToggle) return true; // polled once per physical press in BeforeFrame
+        return route == Route::Panel && (menu.m_exitState != zCMenu::NONE || panel.Key(key));
     }
 
     void BeforeFrame(zCMenu* owner) {
@@ -1119,14 +1126,15 @@ public:
         if (archolos) {
             const bool down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
             const bool pressed = !std::exchange(toggleHeld, down) && down;
-            if (pressed && !closing && menu.m_exitState == zCMenu::NONE && HasFocus(window)) ToggleNative();
+            if (pressed && QuestBook::JournalInput::AllowsHiddenToggle(archolos, FirstBindingIsJournal(KEY_F6))
+                && menu.m_exitState == zCMenu::NONE && HasFocus(window)) ToggleNative();
             if (nativeMode) return;
         }
         if (input.TakeFocusLoss() || !HasFocus(window)) {
             RestoreMouse();
             input.Discard();
         }
-        if (closing || menu.m_exitState != zCMenu::NONE || !zinput
+        if (menu.m_exitState != zCMenu::NONE || !zinput
             || !HasFocus(window) || !ClientBounds(window, client)) return;
         if (!cursorActive) {
             if (!listening) listening = input.Start(window);
@@ -1143,7 +1151,6 @@ public:
         const auto events = input.Take();
         const auto click = ClickAt(events.leftClick, VK_LBUTTON, leftHeld);
         if (ClickAt(events.rightClick, VK_RBUTTON, rightHeld) || (click && panel.CloseAt(*click))) {
-            closing = true;
             menu.HandleEvent(KEY_ESCAPE);
             return;
         }
@@ -1156,7 +1163,7 @@ public:
 
     bool ReplaceDraw(zCView* native) {
         if (native != menu.m_pWindow || nativeMode) return false;
-        if (ready && (closing || menu.m_exitState == zCMenu::BACK)) return true;
+        if (ready && menu.m_exitState == zCMenu::BACK) return true;
         if (zCMenu::GetActive() != &menu || !menu.m_screenInitDone) return false;
         if (!initialized) {
             initialized = true;
