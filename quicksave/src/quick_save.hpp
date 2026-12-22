@@ -38,6 +38,20 @@ struct Slot {
     SaveStamp stamp;
 };
 
+inline bool NewerOnDisk(const SaveStamp& a, const SaveStamp& b) {
+    return a.info.time > b.info.time || (a.info.time == b.info.time && a.data.time > b.data.time);
+}
+
+inline std::optional<int> LatestSavedSlot(const std::vector<Slot>& menuOrder, int currentSelection) {
+    const Slot* best = nullptr;
+    for (const auto& slot : menuOrder) {
+        if (slot.kind != Slot::Kind::Saved || !slot.stamp.Complete()) continue;
+        if (!best || NewerOnDisk(slot.stamp, best->stamp)
+            || (!NewerOnDisk(best->stamp, slot.stamp) && slot.id == currentSelection)) best = &slot;
+    }
+    return best ? std::optional<int>{best->id} : std::nullopt;
+}
+
 struct Checkpoint {
     int id;
     SaveStamp stamp;
@@ -65,7 +79,7 @@ inline std::optional<int> NextSlot(const std::vector<Slot>& menuOrder,
     if (anchor == menuOrder.end()) {
         for (auto i = menuOrder.begin(); i != menuOrder.end(); ++i)
             if (i->kind == Slot::Kind::Saved
-                && (anchor == menuOrder.end() || i->stamp.info.time >= anchor->stamp.info.time))
+                && (anchor == menuOrder.end() || !NewerOnDisk(anchor->stamp, i->stamp)))
                 anchor = i;
     }
     auto next = anchor == menuOrder.end() ? menuOrder.begin() : anchor + 1;

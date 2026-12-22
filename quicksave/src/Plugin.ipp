@@ -37,7 +37,8 @@ fs::path NativeSlotPath(oCSavegameManager& manager, const fs::path& root, int id
     if (!part.empty() && part.filename().empty()) part = part.parent_path();
     if (part.empty() || part.has_root_path() || part.has_parent_path() || part == L"." || part == L"..") return {};
     if (part.native().find_first_of(L"/\\:") != std::wstring::npos) return {};
-    if (_wcsicmp(part.c_str(), L"current") == 0 || _wcsicmp(part.c_str(), L"quicksave") == 0) return {};
+    if (_wcsicmp(part.c_str(), L"current") == 0
+        || (id > 0 && _wcsicmp(part.c_str(), L"quicksave") == 0)) return {};
     return root / part;
 }
 
@@ -88,10 +89,22 @@ Slot InspectSlot(const fs::path& directory, int id, oCSavegameInfo& info) {
     return result;
 }
 
-bool HasSaveCommand(zCMenuItem& item) {
+bool AvailableSlotItem(zCMenuItem& item) {
+    if (!item.GetIsVisible() || !item.GetIsSelectable()) return false;
+    // The following native Activate call evaluates these option flags.
+    // Apply the same rule now so it cannot hide a freshly chosen load row.
+    const auto& option = item.m_parHideIfOptionSet;
+    const auto& section = item.m_parHideIfOptionSectionSet;
+    if (option.IsEmpty()) return true;
+    if (!zoptions) return false;
+    const int value = zoptions->EntryExists(section, option.ToChar()) ? zoptions->ReadInt(section, option.ToChar(), 0) : 0;
+    return value != item.m_parHideOnValue;
+}
+
+bool HasSlotCommand(zCMenuItem& item, const char* expected) {
     for (int i = 0; i < MAX_SEL_ACTIONS; ++i) {
         if (item.GetSelActionType(i) == SEL_ACTION_CLOSE
-            && _stricmp(item.GetSelActionString(i).ToChar(), "SAVEGAME_SAVE") == 0) return true;
+            && _stricmp(item.GetSelActionString(i).ToChar(), expected) == 0) return true;
     }
     return false;
 }
@@ -113,7 +126,7 @@ std::vector<MenuSlot> VisibleSlots(CGameManager& manager, const fs::path& root) 
     for (const auto& menuId : menu->itemID) {
         if (menuId.IsEmpty()) continue;
         auto* item = zCMenuItem::GetByName(menuId);
-        if (!item || !item->GetIsVisible() || !item->GetIsSelectable() || !HasSaveCommand(*item)) continue;
+        if (!item || !AvailableSlotItem(*item) || !HasSlotCommand(*item, "SAVEGAME_SAVE")) continue;
         // The native helper applies the active engine slot range, including
         // changes made by the installed engine. Never guess a fixed count.
         const int id = menu->GetMenuItemSlotNr(item);
@@ -265,6 +278,67 @@ int __fastcall HandleQuickSave(CGameManager* manager, void* edx, int key) {
         }
     }
     return HandleQuickSaveHook(manager, edx, key);
+}
+
+void SelectLatestLoadSlot(oCMenuSavegame* menu) {
+    if (!menu || menu->mode != oCMenuSavegame::LOAD || !gameMan
+        || menu != gameMan->menu_load_savegame || zCMenu::GetActive() != menu || !menu->m_screenInitDone
+        || !menu->savegameManager || menu->savegameManager != gameMan->savegameManager
+        || !menu->savegameManager->initialized || menu->m_listItems.GetNum() > MAX_ITEMS) return;
+    const auto root = SaveProfile();
+    if (root.empty()) return;
+    auto& saves = *menu->savegameManager;
+    std::vector<Slot> candidates;
+    std::vector<zCMenuItem*> items;
+    // At ScreenInit return the engine has built the real rows and applied
+    // save compatibility checks. No assumptions about slot count or index.
+    for (int i = 0; i < menu->m_listItems.GetNum(); ++i) {
+        auto* item = menu->m_listItems[i];
+        if (!item || !AvailableSlotItem(*item)
+            || !HasSlotCommand(*item, "SAVEGAME_LOAD")) continue;
+        const int id = menu->GetMenuItemSlotNr(item);
+        if (id < 0 || id >= saves.infoList.GetNum()) continue;
+        auto* info = saves.GetSavegame(id);
+        if (!info || info->m_SlotNr != id || info->m_notCompatible || !info->DoesSavegameExist()) continue;
+        const auto directory = NativeSlotPath(saves, root, id);
+        if (directory.empty()) continue;
+        auto slot = InspectSlot(directory, id, *info);
+        if (slot.kind == Slot::Kind::Saved) {
+            candidates.push_back(std::move(slot));
+            items.push_back(item);
+        }
+    }
+    const auto previous = menu->GetSelectedSlot();
+    const auto latest = LatestSavedSlot(candidates, previous);
+    if (!latest || *latest == previous) return;
+    const auto pos = std::find_if(candidates.begin(), candidates.end(),
+        [&](const auto& slot) { return slot.id == *latest; });
+    if (pos == candidates.end()) return;
+    auto* item = items[static_cast<std::size_t>(pos - candidates.begin())];
+    if (!menu->SetActiveItem(item)) return;
+    // GetNumberOfActiveItem returns an ordinal among selectable entries,
+    // not the raw list index. SetActiveItem has set m_mainSel natively.
+    const int index = menu->m_mainSel;
+    if (index < 0 || index >= menu->m_listItems.GetNum() || menu->m_listItems[index] != item
+        || menu->GetMenuItemSlotNr(item) != *latest) return;
+    // Mirror native oCMenuSavegame::HandleEvent's selection bookkeeping and
+    // preview refresh. No synthetic keys, command, or Read_Savegame call.
+    menu->m_selSlotItemIndex = index;
+    menu->m_selSlot = *latest;
+    menu->HandleSlotChange(previous);
+}
+
+void __fastcall OpenSaveMenu(oCMenuSavegame*, void*);
+auto OpenSaveMenuHook = Union::CreateHook(
+    SIGNATURE_OF(&oCMenuSavegame::ScreenInit), &OpenSaveMenu, Union::HookType::Hook_Detours);
+
+void __fastcall OpenSaveMenu(oCMenuSavegame* menu, void* edx) {
+    OpenSaveMenuHook(menu, edx);
+    try {
+        SelectLatestLoadSlot(menu);
+    } catch (const std::exception&) {
+        // Failure to rank files leaves the stock selection and menu usable.
+    }
 }
 
 } // namespace

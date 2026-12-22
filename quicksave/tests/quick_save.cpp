@@ -49,6 +49,14 @@ int main() {
     state.ChangeProfile({});
     CHECK(!state.checkpoint && NextSlot(empty,state.checkpoint,state.pending) == 1);
 
+    CHECK(LatestSavedSlot(empty, 1) == std::nullopt);
+    CHECK(LatestSavedSlot({{19,K::Saved,a},{3,K::Saved,c},{20,K::Saved,b}}, 19) == 3);
+    CHECK(LatestSavedSlot({{0,K::Saved,c},{19,K::Saved,b}}, 19) == 0); // visible native quickslot can be loaded
+    CHECK(LatestSavedSlot({{0,K::Unknown,c},{19,K::Saved,b}}, 0) == 19);
+    CHECK(LatestSavedSlot({{3,K::Saved,a},{7,K::Saved,a}}, 7) == 7); // tied: retain current selection
+    CHECK(LatestSavedSlot({{1,K::Saved,a},{2,K::Saved,{a.info,b.data,a.head}}}, 1) == 2);
+    CHECK(LatestSavedSlot({{1,K::Saved,{c.info,{},c.head}},{2,K::Saved,b}}, 1) == 2);
+
     CHECK(HasKey("1600", 22));
     CHECK(HasKey("19001600", 22));
     CHECK(!HasKey("0016",22));
