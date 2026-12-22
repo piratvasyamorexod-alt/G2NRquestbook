@@ -647,14 +647,9 @@ class JournalPanel : public zCView {
     std::vector<std::string> Wrap(std::string text, int width) {
         Normalize(text);
         std::vector<std::string> result;
-        for (std::size_t begin = 0; begin < text.size();) {
-            auto end = text.find('\n', begin);
-            if (end == std::string::npos) end = text.size();
-            auto paragraph = std::string_view(text).substr(begin, end - begin);
-            if (!paragraph.empty() && paragraph.back() == '\r') paragraph.remove_suffix(1);
+        QuestBook::ForEachDisplayLine(text, [&](std::string_view paragraph) {
             WrapLine(paragraph, width, result);
-            begin = end + 1;
-        }
+        });
         return result;
     }
 
@@ -686,11 +681,10 @@ class JournalPanel : public zCView {
         for (auto* node = log.GetNextInList(); node; node = node->GetNextInList()) {
             const auto* entry = node->GetData();
             if (!entry) continue;
-            auto wrapped = Wrap(entry->m_strDescription.ToChar(), (std::max)(1, reading.width - 12));
-            if (wrapped.empty()) continue;
-            if (!entryLines.empty()) entryLines.emplace_back();
-            entryLines.insert(entryLines.end(), std::make_move_iterator(wrapped.begin()),
-                             std::make_move_iterator(wrapped.end()));
+            QuestBook::AppendClassicLogEntry(entryLines, entry->m_strDescription.ToChar(),
+                archolos && tab == Notes, [this](std::string text) {
+                    return Wrap(std::move(text), (std::max)(1, reading.width - 12));
+                });
         }
     }
 
