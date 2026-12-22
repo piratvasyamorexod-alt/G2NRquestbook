@@ -39,7 +39,9 @@ struct Slot {
 };
 
 inline bool NewerOnDisk(const SaveStamp& a, const SaveStamp& b) {
-    return a.info.time > b.info.time || (a.info.time == b.info.time && a.data.time > b.data.time);
+    // savedat.sav is game state. Plugins may write saveinfo.sav solely to
+    // change the title, which must not move that slot to the top.
+    return a.data.time > b.data.time;
 }
 
 inline std::optional<int> LatestSavedSlot(const std::vector<Slot>& menuOrder, int currentSelection) {
@@ -88,6 +90,28 @@ inline std::optional<int> NextSlot(const std::vector<Slot>& menuOrder,
     // it automatically; manual Save remains available.
     return next->kind == Slot::Kind::Unknown ? std::nullopt : std::optional<int>{next->id};
 }
+
+class PhysicalPress {
+    bool waitRelease = true;
+    bool wasDown = false;
+    bool prepared = false;
+public:
+    void Invalidate() { waitRelease = true; prepared = false; }
+    void Observe(bool down, bool eligible) {
+        if (!down) {
+            waitRelease = wasDown = prepared = false;
+            return;
+        }
+        if (!eligible) prepared = false;
+        else if (!wasDown && !waitRelease) prepared = true;
+        wasDown = true;
+    }
+    bool Take() {
+        const bool fire = prepared;
+        prepared = false;
+        return fire;
+    }
+};
 
 struct State {
     std::optional<Checkpoint> checkpoint;

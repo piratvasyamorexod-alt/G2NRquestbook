@@ -57,6 +57,33 @@ int main() {
     CHECK(LatestSavedSlot({{1,K::Saved,a},{2,K::Saved,{a.info,b.data,a.head}}}, 1) == 2);
     CHECK(LatestSavedSlot({{1,K::Saved,{c.info,{},c.head}},{2,K::Saved,b}}, 1) == 2);
 
+    CHECK(LatestSavedSlot({{1,K::Saved,{c.info,a.data,a.head}},{2,K::Saved,b}}, 1) == 2); // title-only change
+    PhysicalPress key;
+    key.Observe(true,true);  // plugin started while U was held
+    CHECK(!key.Take());
+    key.Observe(false,true);
+    key.Observe(true,true);
+    CHECK(key.Take() && !key.Take());
+    key.Observe(true,false); // native save temporarily blocks gameplay
+    key.Observe(true,true);
+    CHECK(!key.Take()); // still the same hold
+    key.Observe(false,true);
+    key.Observe(true,false); // U pressed in dialogue and held into world
+    key.Observe(true,true);
+    CHECK(!key.Take());
+    key.Observe(false,true);
+    key.Observe(true,true);
+    key.Invalidate(); // lost focus between native poll and dispatch
+    key.Observe(true,true);
+    CHECK(!key.Take());
+    key.Observe(false,true);
+    key.Invalidate(); // U was pressed while focus was away
+    key.Observe(true,true);
+    CHECK(!key.Take());
+    key.Observe(false,true);
+    key.Observe(true,true);
+    CHECK(key.Take());
+
     CHECK(HasKey("1600", 22));
     CHECK(HasKey("19001600", 22));
     CHECK(!HasKey("0016",22));

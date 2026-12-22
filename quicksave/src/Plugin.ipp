@@ -5,6 +5,9 @@
 #include <string>
 #include <utility>
 #include <Windows.h>
+#include <CommCtrl.h>
+
+#pragma comment(lib, "Comctl32.lib")
 
 namespace GOTHIC_NAMESPACE {
 #if ENGINE == Engine_G2A
@@ -14,7 +17,40 @@ namespace fs = std::filesystem;
 using namespace G2NRQuickSave;
 
 State rotation;
+PhysicalPress uPress;
+HWND focusWatcher = nullptr;
 fs::path activeProfile;
+
+HWND ActiveGameWindow() {
+    return hWndApp ? GetAncestor(hWndApp, GA_ROOT) : nullptr;
+}
+
+bool HasForeground() {
+    const auto window = ActiveGameWindow(), foreground = GetForegroundWindow();
+    return window && foreground && window == GetAncestor(foreground, GA_ROOT);
+}
+
+LRESULT CALLBACK TrackFocus(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    if ((message == WM_ACTIVATEAPP && !wp) || (message == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE)
+        || message == WM_KILLFOCUS) uPress.Invalidate();
+    if (message == WM_NCDESTROY) {
+        uPress.Invalidate();
+        RemoveWindowSubclass(hwnd, TrackFocus, id);
+        if (focusWatcher == hwnd) focusWatcher = nullptr;
+    }
+    return DefSubclassProc(hwnd, message, wp, lp);
+}
+
+bool WatchFocus() {
+    const auto window = ActiveGameWindow();
+    if (window && focusWatcher == window) return true;
+    if (focusWatcher) RemoveWindowSubclass(std::exchange(focusWatcher, nullptr), TrackFocus, 0);
+    uPress.Invalidate();
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()
+        || !SetWindowSubclass(window, TrackFocus, 0, 0)) return false;
+    focusWatcher = window;
+    return true;
+}
 
 // The normal engine save directory is selected by the active GothicStarter
 // profile. Do not cache settings from Gothic.ini or assume a shared "saves".
@@ -205,8 +241,7 @@ bool CanAskNative(CGameManager* manager) {
         || !oCInformationManager::GetInformationManager().HasFinished()
         || oCDocumentManager::GetDocumentManager().GetEnableHandleEvent()
         || (zCConsole::cur_console && zCConsole::cur_console->IsVisible())) return false;
-    const auto foreground = GetForegroundWindow();
-    if (!hWndApp || !foreground || GetAncestor(hWndApp, GA_ROOT) != GetAncestor(foreground, GA_ROOT)) return false;
+    if (!HasForeground()) return false;
     for (auto* node = oCItemContainer::contList.GetNextInList(); node; node = node->GetNextInList()) {
         auto* container = node->GetData();
         if (container && container->IsOpen()) return false;
@@ -218,13 +253,16 @@ void Notify(const std::string& text) {
     if (screen) screen->PrintTimedCX(7100, zSTRING(text.c_str()), 2.0f, nullptr);
 }
 
+bool ModifiersHeld() {
+    return ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_SHIFT)) & 0x8000) != 0;
+}
+
 bool PressU(CGameManager* manager) {
-    if (rotation.busy || !CanAskNative(manager)
-        || ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_SHIFT)) & 0x8000)
+    if (rotation.busy || !CanAskNative(manager) || ModifiersHeld()
         || zinput->GetFirstBindedLogicalKey(KEY_U) || ScriptBindingUsesU()
         || !zinput->KeyPressed(KEY_U)) return false;
-    // Stock F5 reads the same native one-shot; OS/engine repeat doesn't
-    // re-arm this flag. F5 and every other key go to the original untouched.
+    // Require both an engine U event and its toggle. The separate physical
+    // edge sampler prevents re-armed toggles from repeats or focus changes.
     const bool fresh = zinput->KeyToggled(KEY_U) != 0;
     if (!rotation.CanStart(GetTickCount64(), fresh)) return false;
     int saveAllowed = 0;
@@ -264,12 +302,31 @@ bool PressU(CGameManager* manager) {
     return true;
 }
 
+void __fastcall ObserveKeyboard(zCInput_Win32*, void*);
+auto ObserveKeyboardHook = Union::CreateHook(
+    SIGNATURE_OF(&zCInput_Win32::ProcessInputEvents), &ObserveKeyboard, Union::HookType::Hook_Detours);
+
+void __fastcall ObserveKeyboard(zCInput_Win32* input, void* edx) {
+    ObserveKeyboardHook(input, edx);
+    if (input != zinput) return;
+    if (!WatchFocus() || !HasForeground()) {
+        uPress.Invalidate();
+        return;
+    }
+    // Win32's high bit supplements the engine state when a wrapper clears
+    // its DI pressed array during Alt+Tab or a modal change.
+    const auto vk = MapVirtualKeyW(KEY_U, MAPVK_VSC_TO_VK_EX);
+    const bool down = input->KeyPressed(KEY_U) || (vk && (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000));
+    uPress.Observe(down, down && !rotation.busy && !ModifiersHeld() && CanAskNative(gameMan)
+        && !input->GetFirstBindedLogicalKey(KEY_U));
+}
+
 int __fastcall HandleQuickSave(CGameManager*, void*, int);
 auto HandleQuickSaveHook = Union::CreateHook(
     SIGNATURE_OF(&CGameManager::HandleEvent), &HandleQuickSave, Union::HookType::Hook_Detours);
 
 int __fastcall HandleQuickSave(CGameManager* manager, void* edx, int key) {
-    if (key == KEY_U) {
+    if (key == KEY_U && uPress.Take()) {
         try {
             if (PressU(manager)) return TRUE;
         } catch (const std::exception&) {
