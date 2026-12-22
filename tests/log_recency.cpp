@@ -42,6 +42,12 @@ int main() {
     // native cards are old/read even if their game state is already active.
     Check(!recency.GetNative(NativeKind::Bestiary, 414).unread);
     Check(!recency.GetNative(NativeKind::Bounty, 551).unread);
+    recency.PrimeNative(NativeKind::Bestiary, 414, NativeRevision::Discovered);
+    recency.PrimeNative(NativeKind::Bounty, 551, NativeRevision::Ready);
+    recency.RecordNative(NativeKind::Bestiary, 414, NativeRevision::Discovered); // another copy of a known book
+    recency.RecordNative(NativeKind::Bounty, 551, NativeRevision::Ready); // repeated notification after restore
+    Check(!recency.GetNative(NativeKind::Bestiary, 414).unread);
+    Check(!recency.GetNative(NativeKind::Bounty, 551).unread);
     recency.RecordStatus(&completed, 2, 2);
     Check(!recency.Get(&completed).unread);
 
@@ -60,6 +66,7 @@ int main() {
     Check(recency.GetNative(NativeKind::Bestiary, 20).unread);
 
     recency.RecordNative(NativeKind::Bounty, 20, NativeRevision::Ready);
+    recency.PrimeNative(NativeKind::Bounty, 20, NativeRevision::Ready);
     const auto ready = recency.GetNative(NativeKind::Bounty, 20);
     Check(ready.unread && ready.order > bounty.order);
     recency.RecordNative(NativeKind::Bounty, 20, NativeRevision::Ready);

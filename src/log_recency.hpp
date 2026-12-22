@@ -47,6 +47,13 @@ public:
         table.insert_or_assign(instance, NativeActivity{revision, Fresh()});
     }
 
+    void PrimeNative(NativeKind kind, int instance, NativeRevision revision) {
+        if (instance <= 0) return;
+        auto& table = For(kind);
+        auto [item, inserted] = table.try_emplace(instance, NativeActivity{revision, {}});
+        if (!inserted && item->second.revision < revision) item->second.revision = revision;
+    }
+
     Activity GetNative(NativeKind kind, int instance) const {
         const auto& table = For(kind);
         const auto find = table.find(instance);
@@ -69,8 +76,10 @@ public:
         if (item != topics.end()) item->second.unread = false;
     }
 
+    void ClearClassic() { topics.clear(); }
+
     void Clear() {
-        topics.clear();
+        ClearClassic();
         for (auto& table : native) table.clear();
         counter = 0;
     }
