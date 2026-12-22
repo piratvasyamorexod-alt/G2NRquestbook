@@ -29,7 +29,7 @@ struct SaveStamp {
 constexpr bool VerifiedWrite(const SaveStamp& before, const SaveStamp& after) {
     // The engine API returns void. Old files, partial writes and metadata-only
     // writes must never be treated as successful advances.
-    return after.Complete() && before.info != after.info && before.data != after.data;
+    return after.Complete() && before.info != after.info && before.data != after.data && before.head != after.head;
 }
 
 struct Slot {

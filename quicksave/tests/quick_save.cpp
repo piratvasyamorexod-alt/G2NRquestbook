@@ -42,6 +42,7 @@ int main() {
     CHECK(!VerifiedWrite(a,a)); // stale files
     CHECK(!VerifiedWrite(a,{b.info,a.data,b.head})); // only metadata changed
     CHECK(!VerifiedWrite(a,{b.info,b.data,{}})); // missing native world header
+    CHECK(!VerifiedWrite(a,{b.info,b.data,a.head})); // stale native world header
     CHECK(VerifiedWrite(a,b)); // ordinary overwriting works
     state.ChangeProfile(Checkpoint{3,c});
     CHECK(!state.pending && state.checkpoint->id == 3 && state.CanStart(0,true));
