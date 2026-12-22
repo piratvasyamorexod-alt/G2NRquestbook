@@ -3,11 +3,35 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string_view>
 #include <vector>
 
 namespace G2NRQuickSave {
+
+inline std::filesystem::path ResolveProfilePath(const std::filesystem::path& configured,
+                                               const std::filesystem::path& gameRoot) {
+    if (configured.empty()) return {};
+    if (configured.is_absolute()) return configured.lexically_normal();
+    // Reject drive-relative C:foo: Windows would consult its per-drive cwd.
+    // A ZenGin root-relative path is instead rooted under DIR_ROOT.
+    if (configured.has_root_name() || !gameRoot.is_absolute()) return {};
+    const auto relative = configured.relative_path();
+    if (relative.empty()) return {};
+    return (gameRoot / relative).lexically_normal();
+}
+
+class MenuVisit {
+    const void* open = nullptr;
+public:
+    bool First(const void* active) {
+        const bool first = active && active != open;
+        open = active;
+        return first;
+    }
+    void Reset() { open = nullptr; }
+};
 
 struct FileStamp {
     std::uint64_t time = 0;

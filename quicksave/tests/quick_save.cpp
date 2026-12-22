@@ -85,6 +85,29 @@ int main() {
     key.Observe(true,true);
     CHECK(key.Take());
 
+    MenuVisit visit;
+    int loadMenu = 0, otherLoad = 1;
+    CHECK(!visit.First(nullptr));
+    CHECK(visit.First(&loadMenu));
+    CHECK(!visit.First(&loadMenu)); // user selection remains after first frame
+    CHECK(!visit.First(nullptr)); // leave to parent
+    CHECK(visit.First(&loadMenu)); // re-open same native object
+    visit.Reset();
+    CHECK(visit.First(&loadMenu)); // immediate reopen after native close
+    CHECK(visit.First(&otherLoad));
+#ifdef _WIN32
+    using std::filesystem::path;
+    const path gothic = LR"(F:\SteamLibrary\steamapps\common\Gothic II)";
+    const path odyssee = gothic / L"Saves_ODYSSEE";
+    CHECK(ResolveProfilePath(L"Saves_ODYSSEE", gothic) == odyssee);
+    CHECK(ResolveProfilePath(LR"(\Saves_ODYSSEE)", gothic) == odyssee);
+    CHECK(ResolveProfilePath(odyssee, L"C:\\Other") == odyssee);
+    CHECK(ResolveProfilePath(LR"(G:\Games\Saves_Archolos)", gothic) == LR"(G:\Games\Saves_Archolos)");
+    CHECK(ResolveProfilePath(LR"(F:Saves_ODYSSEE)", gothic).empty());
+    CHECK(ResolveProfilePath(LR"(\Saves_ODYSSEE)", L"System").empty());
+    CHECK(ResolveProfilePath({}, gothic).empty());
+#endif
+
     CHECK(HasKey("1600", 22));
     CHECK(HasKey("19001600", 22));
     CHECK(!HasKey("0016",22));
