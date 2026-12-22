@@ -24,14 +24,57 @@ inline std::filesystem::path ResolveProfilePath(const std::filesystem::path& con
 
 class MenuVisit {
     const void* open = nullptr;
+    int initialRow = -1;
+    bool pending = false;
+    bool seeded = false;
 public:
-    bool First(const void* active) {
-        const bool first = active && active != open;
-        open = active;
-        return first;
+    void Open(const void* menu, int row) {
+        open = menu;
+        initialRow = row;
+        pending = menu != nullptr;
+        seeded = false;
     }
-    void Reset() { open = nullptr; }
+    bool TakeInitial(const void* menu, int row, bool inputAlreadyStarted) {
+        if (!menu || menu != open || !pending) return false;
+        pending = false;
+        return row == initialRow && !inputAlreadyStarted;
+    }
+    void RecordSeed(const void* menu, bool changed) {
+        if (menu && menu == open && changed) seeded = true;
+    }
+    bool Seeded(const void* menu) const { return menu && menu == open && seeded; }
+    void Close(const void* menu) { if (menu && menu == open) Open(nullptr, -1); }
 };
+
+struct ConfirmedRow {
+    int index;
+    int slot;
+};
+
+// Normal HandleAction uses the active row, while ForceSelAction may pass
+// an explicit one. Neither path may substitute the disk-most-recent slot.
+template<class Item, class RowAt, class NativeSlotFrom>
+std::optional<ConfirmedRow> ResolveConfirmedRow(int count, int activeIndex, const Item* explicitRow,
+                                                RowAt rowAt, NativeSlotFrom nativeSlotFrom) {
+    const auto at = [&](int i) -> std::optional<ConfirmedRow> {
+        if (i < 0 || i >= count) return std::nullopt;
+        auto* item = rowAt(i);
+        if (!item) return std::nullopt;
+        const auto slot = nativeSlotFrom(item);
+        if (!slot) return std::nullopt;
+        return ConfirmedRow{i, *slot};
+    };
+    if (!explicitRow) return at(activeIndex);
+    for (int i = 0; i < count; ++i) {
+        if (rowAt(i) == explicitRow) return at(i);
+    }
+    return std::nullopt; // explicit but alien row; never substitute active row
+}
+
+inline void CommitConfirmedRow(ConfirmedRow row, int& nativeIndex, int& nativeSlot) {
+    nativeIndex = row.index;
+    nativeSlot = row.slot;
+}
 
 struct FileStamp {
     std::uint64_t time = 0;

@@ -27,7 +27,7 @@ foreach ($source in @("Plugin.ipp", "quick_save.hpp")) {
 $cmake = Join-Path $template "CMakeLists.txt"
 $body = [IO.File]::ReadAllText($cmake)
 $body = $body.Replace("project(UnionPlugin", "project(G2NRQuickSave")
-$body = $body.Replace('VERSION ${PROJECT_VERSION}', 'VERSION 0.1.2.0')
+$body = $body.Replace('VERSION ${PROJECT_VERSION}', 'VERSION 0.1.3.0')
 if ($body -notmatch "project\(G2NRQuickSave") { throw "Upstream CMake file changed" }
 [IO.File]::WriteAllText($cmake, $body)
 cmake -S $template -B $build -G "Visual Studio 17 2022" -A Win32 -DGOTHIC_API_G2A=ON

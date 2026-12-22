@@ -103,16 +103,75 @@ int main() {
     key.Observe(true,true);
     CHECK(key.Take());
 
-    MenuVisit visit;
-    int loadMenu = 0, otherLoad = 1;
-    CHECK(!visit.First(nullptr));
-    CHECK(visit.First(&loadMenu));
-    CHECK(!visit.First(&loadMenu)); // user selection remains after first frame
-    CHECK(!visit.First(nullptr)); // leave to parent
-    CHECK(visit.First(&loadMenu)); // re-open same native object
-    visit.Reset();
-    CHECK(visit.First(&loadMenu)); // immediate reopen after native close
-    CHECK(visit.First(&otherLoad));
+    MenuVisit visit, otherVisit;
+    int loadMenu = 0, saveMenu = 1, parentMenu = 2;
+    CHECK(!visit.TakeInitial(&loadMenu, 1, false));
+    visit.Open(&loadMenu, 1);
+    CHECK(!visit.TakeInitial(nullptr, 1, false)); // nested/foreign frame
+    CHECK(visit.TakeInitial(&loadMenu, 1, false));
+    visit.RecordSeed(&loadMenu, true);
+    CHECK(visit.Seeded(&loadMenu));
+    CHECK(!visit.TakeInitial(&parentMenu, 1, false));
+    CHECK(!visit.TakeInitial(&loadMenu, 5, false)); // changing focus does not re-open
+    CHECK(!visit.TakeInitial(&loadMenu, 1, true)); // GO may be temporary
+    CHECK(!visit.TakeInitial(&loadMenu, 5, false)); // after GO is cleared, no reseed
+    visit.Close(&parentMenu);
+    CHECK(visit.Seeded(&loadMenu));
+    otherVisit.Open(&saveMenu, 0);
+    CHECK(otherVisit.TakeInitial(&saveMenu, 0, false));
+    CHECK(!visit.TakeInitial(&loadMenu, 5, false)); // nested save does not reset load
+    visit.Close(&loadMenu);
+    CHECK(!visit.Seeded(&loadMenu));
+    visit.Open(&loadMenu, 5);
+    CHECK(visit.TakeInitial(&loadMenu, 5, false)); // next actual ScreenInit
+    visit.Open(&loadMenu, 5);
+    CHECK(!visit.TakeInitial(&loadMenu, 3, false)); // early user navigation wins
+    CHECK(!visit.TakeInitial(&loadMenu, 5, false));
+    visit.Open(&loadMenu, 5);
+    CHECK(!visit.TakeInitial(&loadMenu, 5, true)); // early activation wins
+    CHECK(!visit.TakeInitial(&loadMenu, 5, false));
+
+    // Stock CGameManager::Menu reads the cached slot on SAVEGAME_LOAD/SAVE.
+    // The slot number and row index differ when there are label/hidden rows.
+    struct Row { int slot; bool visible; bool saved; };
+    Row label{-1,true,false}, latest{19,true,true}, old{3,true,true}, middle{9,true,true};
+    Row hidden{2,false,true}, emptyRow{20,true,false}, quick{0,true,true}, outsider{13,true,true};
+    const std::array<Row*, 8> rows{&label,&latest,&old,&hidden,&middle,&emptyRow,&quick,nullptr};
+    const auto rowAt = [&](int i){ return rows.at(static_cast<std::size_t>(i)); };
+    int nativeIndex = -1, nativeSlot = -1, loadCount = 0, saveCount = 0;
+    const auto confirm = [&](int visualIndex, Row* explicitItem, bool load) {
+        const auto choice = ResolveConfirmedRow<Row>(static_cast<int>(rows.size()), visualIndex,
+            explicitItem, rowAt, [load](Row* item) -> std::optional<int> {
+                if (!item->visible || item->slot < (load ? 0 : 1) || (load && !item->saved))
+                    return std::nullopt;
+                return item->slot;
+            });
+        if (!choice) return -1;
+        CommitConfirmedRow(*choice, nativeIndex, nativeSlot);
+        if (load) ++loadCount; else ++saveCount;
+        return nativeSlot;
+    };
+    CommitConfirmedRow({1,19}, nativeIndex, nativeSlot); // latest highlighted
+    CHECK(loadCount == 0 && saveCount == 0); // merely opening menu does nothing
+    int visualIndex = 2;  // navigation changes active row, with the old cache untouched
+    CHECK(nativeSlot == 19);
+    CHECK(confirm(visualIndex,nullptr,true) == 3 && nativeIndex == 2 && loadCount == 1);
+    CommitConfirmedRow({1,19}, nativeIndex, nativeSlot);
+    CHECK(confirm(1,&middle,true) == 9 && nativeIndex == 4 && loadCount == 2); // click supplies its own row
+    CHECK(confirm(6,nullptr,true) == 0 && nativeIndex == 6 && loadCount == 3);
+    CHECK(confirm(1,nullptr,true) == 19 && nativeIndex == 1 && loadCount == 4); // no navigation
+    CHECK(confirm(1,&outsider,true) == -1 && nativeSlot == 19 && loadCount == 4);
+    CHECK(confirm(1,&hidden,true) == -1 && nativeSlot == 19 && loadCount == 4);
+    CHECK(confirm(5,nullptr,true) == -1 && loadCount == 4); // empty not loadable
+    CHECK(confirm(-1,nullptr,true) == -1 && loadCount == 4);
+    CHECK(confirm(7,nullptr,true) == -1 && loadCount == 4);
+    CommitConfirmedRow({5,20}, nativeIndex, nativeSlot); // Save suggests slot 20
+    CHECK(saveCount == 0);
+    CHECK(confirm(2,nullptr,false) == 3 && nativeIndex == 2 && saveCount == 1); // manual slot instead
+    CHECK(confirm(5,&middle,false) == 9 && nativeIndex == 4 && saveCount == 2);
+    CHECK(confirm(5,nullptr,false) == 20 && nativeIndex == 5 && saveCount == 3);
+    CHECK(confirm(6,nullptr,false) == -1 && nativeSlot == 20 && saveCount == 3); // no slot 0 writes
+    CHECK(confirm(0,nullptr,false) == -1 && nativeSlot == 20 && saveCount == 3);
 #ifdef _WIN32
     using std::filesystem::path;
     const path gothic = LR"(F:\SteamLibrary\steamapps\common\Gothic II)";

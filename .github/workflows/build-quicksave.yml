@@ -1,7 +1,7 @@
 name: Build G2NRQuickSave
 on:
   push:
-    branches: [feature/rotating-quicksave]
+    branches: [feature/rotating-quicksave, fix/quicksave-manual-slot]
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,6 +24,6 @@ jobs:
       - name: Upload G2NRQuickSave VDF
         uses: actions/upload-artifact@v4
         with:
-          name: G2NRQuickSave-0.1.2
+          name: G2NRQuickSave-0.1.3
           path: quicksave/release/G2NRQuickSave.vdf
           if-no-files-found: error
