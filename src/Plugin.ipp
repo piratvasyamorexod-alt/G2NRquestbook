@@ -1,6 +1,7 @@
 ﻿#include "log_list.hpp"
 #include "archolos_text.hpp"
 #include "log_recency.hpp"
+#include "native_snapshot.hpp"
 #include "mouse_win32.hpp"
 #include "mouse_direct_input.hpp"
 
@@ -46,7 +47,7 @@ struct Topic {
     QuestBook::Activity activity;
     std::string nativeText;
     int nativeInstance = 0;
-    int nativeRow = -1;
+    std::string nativeTitle, nativeDetails, nativeImage, nativeBack;
 };
 
 enum Category { Current, Done, Failed, Notes, Bestiary, Bounties, CategoryCount };
@@ -55,7 +56,6 @@ using Topics = std::array<std::vector<Topic>, CategoryCount>;
 
 QuestBook::Recency recency;
 unsigned restoreDepth = 0;
-unsigned gameScriptDepth = 0;
 unsigned worldTransitionDepth = 0;
 
 struct ScopedDepth {
@@ -130,27 +130,15 @@ struct NativeSection {
     const char* entryClass;
     const char* list;
     const char* unlock;
-    const char* selected;
-    const char* update;
-    const char* title;
-    const char* details;
-    const char* image;
-    const char* back;
 };
 
 constexpr NativeSection bestiarySection{
     QuestBook::NativeKind::Bestiary, "MENU_ITEM_SEL_BESTIARY", "BESTIARYENTRIES_ARRAY_TMP", "BESTIARYENTRIES_ARRAY", "BESTIARYENTRY",
-    "MENU_ITEM_LIST_BESTIARY", "BESTIARYUNLOCKED", "BESTIARY_SELECTEDITEMID",
-    "BESTIARY_UPDATESELECTEDITEM", "MENU_ITEM_BESTIARY_CONTENT_VIEWER_TITLE",
-    "MENU_ITEM_BESTIARY_CONTENT_VIEWER_DETAILS", "MENU_ITEM_BESTIARY_CONTENT_VIEWER_IMAGE",
-    "MENU_ITEM_BESTIARY_CONTENT_VIEWER_BACK"
+    "MENU_ITEM_LIST_BESTIARY", "BESTIARYUNLOCKED"
 };
 constexpr NativeSection bountySection{
     QuestBook::NativeKind::Bounty, "MENU_ITEM_SEL_BOUNTYLOG", "BOUNTYLOGENTRIES_ARRAY_TMP", "BOUNTYLOGENTRIES_ARRAY", "BOUNTYLOGENTRY",
-    "MENU_ITEM_LIST_BOUNTYLOG", "BOUNTYLOGUNLOCKED", "BOUNTYLOG_SELECTEDITEMID",
-    "BOUNTYLOG_UPDATESELECTEDITEM", "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_TITLE",
-    "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_DETAILS", "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_IMAGE",
-    "MENU_ITEM_BOUNTYLOG_CONTENT_VIEWER_BACK"
+    "MENU_ITEM_LIST_BOUNTYLOG", "BOUNTYLOGUNLOCKED"
 };
 
 const NativeSection& SectionFor(int tab) { return tab == Bestiary ? bestiarySection : bountySection; }
@@ -193,50 +181,6 @@ int FindScriptFunction(const char* name, unsigned returnType, std::initializer_l
     return index;
 }
 
-struct NativeEvents {
-    struct Callback {
-        int address = -1;
-        zCPar_Symbol* instance = nullptr;
-    };
-    const zCParser* owner = nullptr;
-    const unsigned char* code = nullptr;
-    int codeSize = 0;
-    Callback bestiary, bountyBegin, bountyReady;
-
-    void Resolve(zCParser& p) {
-        if (owner == &p && code == p.stack.stack && codeSize == p.stack.stacksize) return;
-        owner = &p;
-        code = p.stack.stack;
-        codeSize = p.stack.stacksize;
-        const auto callback = [&](const char* name, std::initializer_list<unsigned> parameters,
-                                  const char* instance) {
-            Callback match;
-            const auto idx = FindScriptFunction(name, zPAR_TYPE_VOID, parameters);
-            if (idx < 0) return match;
-            auto* argument = FindInteger(instance);
-            if (!argument || parser->GetSymbol(idx + static_cast<int>(parameters.size())) != argument) return match;
-            int address = -1;
-            parser->GetSymbol(idx)->GetStackPos(address, 0);
-            // Confirm the current script stores its final argument in this local at entry.
-            // PUSHV <symbol-index>, MOVI. Never guess a fixed VM offset.
-            if (address < 0 || address >= codeSize - 5 || code[address] != 65 || code[address + 5] != 9) return match;
-            int operand = -1;
-            std::memcpy(&operand, code + address + 1, sizeof operand);
-            if (operand != idx + static_cast<int>(parameters.size())) return match;
-            return Callback{address, argument};
-        };
-        bestiary = callback("BESTIARY_LOGENTRY", {zPAR_TYPE_STRING, zPAR_TYPE_INT}, "BESTIARY_LOGENTRY.ENTRYINST");
-        bountyBegin = callback("BOUNTY_BEGIN", {zPAR_TYPE_STRING, zPAR_TYPE_INT}, "BOUNTY_BEGIN.ENTRYINST");
-        bountyReady = callback("BOUNTY_READY", {zPAR_TYPE_INT}, "BOUNTY_READY.ENTRYINST");
-    }
-
-    bool Supports(const NativeSection& section) const {
-        return section.kind == QuestBook::NativeKind::Bestiary
-            ? bestiary.instance != nullptr : bountyBegin.instance && bountyReady.instance;
-    }
-};
-NativeEvents nativeEvents;
-
 bool IsNativeInstance(int index, const NativeSection& section) {
     const auto* instance = index > 0 ? parser->GetSymbol(index) : nullptr;
     if (!instance || instance->type != zPAR_TYPE_INSTANCE) return false;
@@ -247,48 +191,6 @@ bool IsNativeInstance(int index, const NativeSection& section) {
         if (parent->type != zPAR_TYPE_PROTOTYPE) break;
     }
     return false;
-}
-
-enum class MenuSchema { Classic, NativeCards, UnrecognizedNative };
-
-bool NativeObserverAvailable();
-
-MenuSchema DetectSchema(zCMenu& menu) {
-    const bool nativeItems = FindMenuItem(menu, bestiarySection.selector)
-        || FindMenuItem(menu, bountySection.selector)
-        || FindMenuItem(menu, bestiarySection.list) || FindMenuItem(menu, bountySection.list);
-    if (!nativeItems) return MenuSchema::Classic;
-    // Do not replace a modded journal we cannot represent. In particular,
-    // a bare reference to a Bestiary or Bounty menu item is not a capability.
-    if (!NativeObserverAvailable() || !parser || !parser->compiled || gameScriptDepth != 0
-        || !FindInteger("BOUNTYLOGCOMPLETEDCOUNT")
-        || FindScriptFunction("GETPTR", zPAR_TYPE_INT, {zPAR_TYPE_INT}) < 0
-        || FindScriptFunction("GETINST", zPAR_TYPE_INT, {zPAR_TYPE_INT}) < 0) {
-        return MenuSchema::UnrecognizedNative;
-    }
-    nativeEvents.Resolve(*parser);
-    const auto textItem = [&](const char* id) {
-        auto* item = FindMenuItem(menu, id);
-        return item && item->GetType() == MENU_ITEM_TEXT;
-    };
-    for (const auto* section : {&bestiarySection, &bountySection}) {
-        if (!FindMenuItem(menu, section->selector) || !FindNativeList(menu, *section)
-            || !FindInteger(section->unlock) || !FindInteger(section->selected)
-            || !FindInteger(section->temporaryArray) || !nativeEvents.Supports(*section)
-            || !textItem(section->title) || !textItem(section->details)
-            || !FindMenuItem(menu, section->image)
-            || !FindMenuItem(menu, section->back)
-            || FindScriptFunction(section->update, zPAR_TYPE_VOID, {}) < 0) return MenuSchema::UnrecognizedNative;
-    }
-    return MenuSchema::NativeCards;
-}
-
-// The native viewer indexes a temporary LeGo zCArray<int> (handles, not
-// identity). Use public script getters for both addresses and instance IDs.
-std::optional<int> ScriptCallInt(int function, int argument) {
-    if (!parser || function < 0 || gameScriptDepth != 0) return {};
-    const auto* result = static_cast<const int*>(parser->CallFunc(function, argument));
-    return result ? std::optional<int>(*result) : std::nullopt;
 }
 
 bool ReadableRange(const void* ptr, std::size_t count) {
@@ -305,30 +207,126 @@ bool ReadableRange(const void* ptr, std::size_t count) {
     return offset < memory.RegionSize && count <= memory.RegionSize - offset;
 }
 
-struct PreserveScriptInstance {
-    zCPar_Symbol* symbol = zCPar_Symbol::instance_sym;
-    void* address = zCPar_Symbol::instance_adr;
-    int caller = parser->curfuncnr;
-    ~PreserveScriptInstance() {
-        zCPar_Symbol::instance_sym = symbol;
-        zCPar_Symbol::instance_adr = address;
-        parser->curfuncnr = caller;
-    }
-};
+// Read the LeGo 32-bit handle tables directly. Neither observation nor
+// opening a card executes Daedalus; Ikarus assumes a fixed native VM frame.
+static_assert(sizeof(zSTRING) == 20);
 
-const zCArray<int>* ScriptArray(int getPtr, const char* name) {
-    const auto handle = ScriptInteger(name);
-    if (!handle || *handle <= 0) return nullptr;
-    const auto address = ScriptCallInt(getPtr, *handle).value_or(0);
-    const auto* array = reinterpret_cast<const zCArray<int>*>(
-        static_cast<std::uintptr_t>(static_cast<unsigned int>(address)));
-    if (!ReadableRange(array, sizeof *array) || array->numInArray < 0 || array->numInArray > 4096 ||
-        array->numInArray > array->numAlloc ||
-        (array->numInArray && !ReadableRange(array->parray, sizeof(int) * array->numInArray))) return nullptr;
-    return array;
+bool ReadNativeBytes(std::uintptr_t address, void* output, std::size_t size) {
+    const auto* memory = reinterpret_cast<const void*>(address);
+    if (!ReadableRange(memory, size)) return false;
+    std::memcpy(output, memory, size);
+    return true;
 }
 
-std::optional<int> BoundBountyFlag(int instance, const char* field) {
+template<class T>
+std::optional<T> ReadAt(std::uintptr_t address) {
+    T copy{};
+    return ReadNativeBytes(address, &copy, sizeof copy) ? std::optional<T>(copy) : std::nullopt;
+}
+
+std::optional<std::uint32_t> ReadHandle(const char* tableName, int handle) {
+    const auto pointer = ScriptInteger(tableName);
+    if (handle <= 0 || !pointer || !*pointer) return {};
+    const auto hash = zCChecksum::GetBufferCRC32(reinterpret_cast<unsigned char*>(&handle), sizeof handle, 0);
+    return QuestBook::Native::ReadHandle(static_cast<std::uint32_t>(*pointer), hash, handle, ReadNativeBytes);
+}
+
+std::optional<std::vector<int>> ScriptArray(const char* name) {
+    const auto handle = ScriptInteger(name);
+    if (!handle) return {};
+    const auto address = ReadHandle("HANDLESPOINTER", *handle);
+    if (!address) return {};
+    return QuestBook::Native::ReadArray(*address, ReadNativeBytes);
+}
+
+bool ClassMember(const char* name, unsigned type, int offset, unsigned count = 1) {
+    const auto* field = parser->GetSymbol(zSTRING(name));
+    return field && field->type == type && (field->flags & zPAR_FLAG_CLASSVAR)
+        && field->offset == offset && field->ele == count;
+}
+
+bool HasNativeStorage() {
+    if (!parser || !parser->compiled || !parser->stack.stack) return false;
+    return FindInteger("HANDLESPOINTER") && FindInteger("HANDLESINSTANCE")
+        && ScriptInteger("MEM_GETBUFFERCRC32.GETBUFFERCRC32_G2") == 0x005F9A10
+        && ClassMember("ZCARRAY.ARRAY", zPAR_TYPE_INT, 0)
+        && ClassMember("ZCARRAY.NUMALLOC", zPAR_TYPE_INT, 4)
+        && ClassMember("ZCARRAY.NUMINARRAY", zPAR_TYPE_INT, 8)
+        && FindScriptFunction("_HT_GET", zPAR_TYPE_INT, {zPAR_TYPE_INT, zPAR_TYPE_INT}) >= 0
+        && FindScriptFunction("GETPTR", zPAR_TYPE_INT, {zPAR_TYPE_INT}) >= 0
+        && FindScriptFunction("GETINST", zPAR_TYPE_INT, {zPAR_TYPE_INT}) >= 0
+        && FindInteger(bestiarySection.persistentArray) && FindInteger(bountySection.persistentArray)
+        && ClassMember("BOUNTYLOGENTRY.READYPTR", zPAR_TYPE_INT, 160)
+        && ClassMember("BOUNTYLOGENTRY.FINISHEDPTR", zPAR_TYPE_INT, 164);
+}
+
+enum class MenuSchema { Classic, NativeCards, UnrecognizedNative };
+
+MenuSchema DetectSchema(zCMenu& menu) {
+    const bool nativeItems = FindMenuItem(menu, bestiarySection.selector)
+        || FindMenuItem(menu, bountySection.selector)
+        || FindMenuItem(menu, bestiarySection.list) || FindMenuItem(menu, bountySection.list);
+    if (!nativeItems) return MenuSchema::Classic;
+    if (!HasNativeStorage() || !FindInteger("BOUNTYLOGCOMPLETEDCOUNT")
+        || !ClassMember("BESTIARYENTRY.NAME", zPAR_TYPE_STRING, 0)
+        || !ClassMember("BESTIARYENTRY.DAMAGETYPE", zPAR_TYPE_STRING, 40)
+        || !ClassMember("BESTIARYENTRY.RESISTANCE", zPAR_TYPE_STRING, 60)
+        || !ClassMember("BESTIARYENTRY.VULNERABILITY", zPAR_TYPE_STRING, 80)
+        || !ClassMember("BESTIARYENTRY.IMAGETEX", zPAR_TYPE_STRING, 100)
+        || !ClassMember("BOUNTYLOGENTRY.NAME", zPAR_TYPE_STRING, 0)
+        || !ClassMember("BOUNTYLOGENTRY.IMAGETEX", zPAR_TYPE_STRING, 120)
+        || !ClassMember("BOUNTYLOGENTRY.BACKTEX", zPAR_TYPE_STRING, 140)) return MenuSchema::UnrecognizedNative;
+    for (const auto* section : {&bestiarySection, &bountySection}) {
+        if (!FindMenuItem(menu, section->selector) || !FindNativeList(menu, *section)
+            || !FindInteger(section->unlock) || !FindInteger(section->temporaryArray)) {
+            return MenuSchema::UnrecognizedNative;
+        }
+    }
+    return MenuSchema::NativeCards;
+}
+
+// Gothic II's stored zSTRING is a 20-byte value (vtable, allocator,
+// buffer, length, reservation). Read a bounded copy, without virtual calls
+// or reference-count changes on live script objects.
+struct ScriptString { std::uint32_t vtable, allocator, bytes; int length, reserve; };
+static_assert(sizeof(ScriptString) == sizeof(zSTRING));
+
+std::optional<std::string> ReadString(std::uintptr_t address) {
+    const auto text = ReadAt<ScriptString>(address);
+    if (!text || text->length < 0 || text->length > 32 * 1024) return {};
+    if (!text->length) return std::string{};
+    const auto* bytes = reinterpret_cast<const char*>(text->bytes);
+    if (!ReadableRange(bytes, text->length)) return {};
+    return std::string(bytes, text->length);
+}
+
+std::optional<std::string> ReadScriptString(const char* name) {
+    auto* symbol = parser->GetSymbol(zSTRING(name));
+    if (!symbol || symbol->type != zPAR_TYPE_STRING || symbol->ele != 1
+        || (symbol->flags & (zPAR_FLAG_CLASSVAR | zPAR_FLAG_EXTERNAL))) return {};
+    return ReadString(reinterpret_cast<std::uintptr_t>(symbol->GetDataAdr(0)));
+}
+
+std::optional<std::string> ReadBestiaryDetails(std::uintptr_t address) {
+    const char* labels[]{"LOG_BESTIARY_DAMAGETYPE", "LOG_BESTIARY_RESISTANCE", "LOG_BESTIARY_VULNERABILITY"};
+    std::string details;
+    for (int i = 0; i < 3; ++i) {
+        const auto label = ReadScriptString(labels[i]);
+        const auto data = ReadString(address + 40 + i * 20);
+        if (!label || !data) return {};
+        if (i) details += "\n\n";
+        details += *label;
+        for (std::size_t next = 0; next < data->size();) {
+            auto stop = data->find('.', next);
+            if (stop == std::string::npos) stop = data->size();
+            if (stop != next) { details += "\n  - "; details.append(*data, next, stop - next); }
+            next = stop + 1;
+        }
+    }
+    return details;
+}
+
+zCPar_Symbol* BoundBountyFlag(int instance, const char* field) {
     // All supported native bounty initializers bind READYPTR/FINISHEDPTR
     // using: PUSHV <integer global>; BL _@; PUSHV <class field>; MOVI.
     // Read the binding rather than creating a game instance or assuming names
@@ -361,9 +359,7 @@ std::optional<int> BoundBountyFlag(int instance, const char* field) {
             auto* global = index >= 0 ? parser->GetSymbol(index) : nullptr;
             if (!global || global->type != zPAR_TYPE_INT || global->ele != 1 ||
                 (global->flags & (zPAR_FLAG_CLASSVAR | zPAR_FLAG_EXTERNAL))) return {};
-            int value = 0;
-            global->GetValue(value, 0);
-            return value;
+            return global;
         }
         // Native constructors are straight-line PCode. Avoid guessing how
         // to traverse control flow or added engine instructions.
@@ -378,35 +374,116 @@ std::optional<int> BoundBountyFlag(int instance, const char* field) {
     return {};
 }
 
-void PrimeRestoredNative() {
-    if (!NativeObserverAvailable() || !parser || !parser->compiled || gameScriptDepth != 0) return;
-    const int getPtr = FindScriptFunction("GETPTR", zPAR_TYPE_INT, {zPAR_TYPE_INT});
-    if (getPtr < 0) return;
-    nativeEvents.Resolve(*parser);
-    PreserveScriptInstance context;
-    for (const auto* section : {&bestiarySection, &bountySection}) {
-        if (!nativeEvents.Supports(*section)) continue;
-        const auto* array = ScriptArray(getPtr, section->persistentArray);
-        if (!array) continue;
-        for (int i = 0; i < array->numInArray; ++i) {
-            const int id = array->parray[i]; // persistent array contains instance IDs
-            if (!IsNativeInstance(id, *section)) continue;
-            auto revision = QuestBook::NativeRevision::Discovered;
-            if (section->kind == QuestBook::NativeKind::Bounty
-                && (BoundBountyFlag(id, "BOUNTYLOGENTRY.READYPTR") == 3
-                    || BoundBountyFlag(id, "BOUNTYLOGENTRY.FINISHEDPTR") == 2)) {
-                revision = QuestBook::NativeRevision::Ready;
-            }
-            recency.PrimeNative(section->kind, id, revision);
+struct JournalObserver {
+    const zCParser* observedParser = nullptr;
+    const unsigned char* observedCode = nullptr;
+    bool supported = false;
+    std::array<bool, 2> nativeBaseline{};
+    struct Bindings { zCPar_Symbol* ready; zCPar_Symbol* finished; };
+    std::unordered_map<int, Bindings> bounty;
+    std::unordered_map<const oCLogTopic*, std::pair<int, std::uint64_t>> classic;
+    bool classicBaseline = false;
+    unsigned long long nextSample = 0;
+
+    void Reset(bool preserveNative) {
+        classic.clear();
+        classicBaseline = false;
+        nextSample = 0;
+        if (!preserveNative) {
+            observedParser = nullptr;
+            observedCode = nullptr;
+            supported = false;
+            nativeBaseline.fill(false);
+            bounty.clear();
         }
     }
-}
 
-std::string ViewerTexture(zCMenu& menu, const char* id) {
-    auto* item = FindMenuItem(menu, id);
-    if (!item || !item->backTex) return {};
-    return item->backTex->GetObjectName().ToChar();
-}
+    bool SupportsNative() {
+        if (!parser || !parser->compiled || !parser->stack.stack) return false;
+        if (observedParser != parser || observedCode != parser->stack.stack) {
+            observedParser = parser;
+            observedCode = parser->stack.stack;
+            bounty.clear();
+            nativeBaseline.fill(false);
+            supported = HasNativeStorage();
+        }
+        return supported;
+    }
+
+    std::optional<QuestBook::NativeRevision> BountyState(int instance) {
+        if (!IsNativeInstance(instance, bountySection)) return {};
+        auto found = bounty.find(instance);
+        if (found == bounty.end()) {
+            found = bounty.emplace(instance, Bindings{
+                BoundBountyFlag(instance, "BOUNTYLOGENTRY.READYPTR"),
+                BoundBountyFlag(instance, "BOUNTYLOGENTRY.FINISHEDPTR")}).first;
+        }
+        const auto binding = found->second;
+        if (!binding.ready || !binding.finished) return {};
+        int ready = 0, finished = 0;
+        binding.ready->GetValue(ready, 0);
+        binding.finished->GetValue(finished, 0);
+        // Completed bounties no longer have a visible row. Priming Ready for
+        // them suppresses duplicate earlier notifications without adding dots.
+        return ready == 3 || finished == 2 ? QuestBook::NativeRevision::Ready
+                                           : QuestBook::NativeRevision::Discovered;
+    }
+
+    void SampleNative(const NativeSection& section) {
+        const auto rows = ScriptArray(section.persistentArray);
+        if (!rows) return;
+        auto& seeded = nativeBaseline[static_cast<std::size_t>(section.kind)];
+        std::vector<std::pair<int, QuestBook::NativeRevision>> observed;
+        for (const int instance : *rows) {
+            if (!IsNativeInstance(instance, section)) return;
+            const auto revision = section.kind == QuestBook::NativeKind::Bounty
+                ? BountyState(instance) : std::optional{QuestBook::NativeRevision::Discovered};
+            if (!revision) return; // incomplete or unrecognized snapshot, don't change the baseline
+            observed.emplace_back(instance, *revision);
+        }
+        for (const auto& [id, revision] : observed) {
+            if (seeded) recency.RecordNative(section.kind, id, revision);
+            else recency.PrimeNative(section.kind, id, revision);
+        }
+        seeded = true;
+    }
+
+    void SampleClassic() {
+        decltype(classic) next;
+        const auto& manager = oCLogManager::GetLogManager();
+        for (auto* node = manager.m_lstTopics.GetNextInList(); node; node = node->GetNextInList()) {
+            const auto* topic = node->GetData();
+            if (!topic || topic->m_enuSection != oCLogTopic::zELogSection_Missions) continue;
+            const int now = topic->m_enuStatus;
+            const auto previous = classic.find(topic);
+            const auto before = recency.Get(topic);
+            if (classicBaseline && GetCategory(*topic) && previous != classic.end()
+                && previous->second.second == before.order) {
+                recency.RecordStatus(topic, previous->second.first, now);
+            }
+            next.emplace(topic, std::pair{now, recency.Get(topic).order});
+        }
+        classic = std::move(next);
+        classicBaseline = true;
+    }
+
+    void Sample(oCGame* game, bool force = false) {
+        // This is reached only from the engine after rendering a world, or
+        // before opening its journal. Never sample during startup/load.
+        if (restoreDepth || worldTransitionDepth || !game || game != ogame || !player
+            || !game->GetWorld() || player->GetHomeWorld() != game->GetWorld()) return;
+        if (!force && zCMenu::GetActive()) return;
+        const auto tick = GetTickCount64();
+        if (!force && tick < nextSample) return;
+        nextSample = tick + 90;
+        SampleClassic();
+        if (SupportsNative()) {
+            SampleNative(bestiarySection);
+            SampleNative(bountySection);
+        }
+    }
+};
+JournalObserver observer;
 
 bool HasCyrillicCaption(zCMenu& menu) {
     const auto caption = MenuText(menu, "MENU_ITEM_SEL_MISSIONS_ACT");
@@ -449,13 +526,8 @@ class JournalPanel : public zCView {
     bool NativeTab() const { return archolos && tab >= ClassicCategoryCount; }
 
     bool ReadNativeTopics(zCMenu& menu) {
-        const int getPtr = FindScriptFunction("GETPTR", zPAR_TYPE_INT, {zPAR_TYPE_INT});
-        const int getInst = FindScriptFunction("GETINST", zPAR_TYPE_INT, {zPAR_TYPE_INT});
         completedBounties = ScriptInteger("BOUNTYLOGCOMPLETEDCOUNT").value_or(-1);
-        if (getPtr < 0 || getInst < 0 || completedBounties < 0) return false;
-        // GetPtr/GetInst only query the LeGo handle tables. Keep script instance
-        // context intact after crossing the engine's CallFunc boundary.
-        PreserveScriptInstance scriptContext;
+        if (completedBounties < 0) return false;
         for (int i = ClassicCategoryCount; i < CategoryCount; ++i) {
             const auto& section = SectionFor(i);
             auto* source = FindNativeList(menu, section);
@@ -467,23 +539,28 @@ class JournalPanel : public zCView {
             const int count = items.GetNumInList();
             const int completed = i == Bounties ? completedBounties : 0;
             if (!count && !completed) continue;
-            const auto* array = ScriptArray(getPtr, section.temporaryArray);
-            if (!array || count < 0 || completed > array->numInArray
-                || count != array->numInArray - completed) return false;
-            if (!count) continue;
+            const auto array = ScriptArray(section.temporaryArray);
+            if (!array || count < 0 || completed > static_cast<int>(array->size())
+                || count != static_cast<int>(array->size()) - completed) return false;
             std::unordered_set<int> seen;
             for (int row = 0; row < count; ++row) {
-                const auto index = QuestBook::NativeArrayIndex(row, count, array->numInArray, completed);
+                const auto index = QuestBook::NativeArrayIndex(row, count, static_cast<int>(array->size()), completed);
                 if (!index) return false;
-                const int id = ScriptCallInt(getInst, array->parray[*index]).value_or(0);
+                const int handle = (*array)[*index];
+                const auto identity = ReadHandle("HANDLESINSTANCE", handle);
+                if (!identity || *identity > 0x7FFFFFFF) return false;
+                const auto id = static_cast<int>(*identity);
                 if (!IsNativeInstance(id, section)) return false;
                 if (!seen.insert(id).second) continue;
-                auto known = QuestBook::NativeRevision::Discovered;
-                if (section.kind == QuestBook::NativeKind::Bounty &&
-                    BoundBountyFlag(id, "BOUNTYLOGENTRY.READYPTR") == 3) known = QuestBook::NativeRevision::Ready;
-                recency.PrimeNative(section.kind, id, known);
+                const auto address = ReadHandle("HANDLESPOINTER", handle);
+                if (!address || !ReadableRange(reinterpret_cast<void*>(*address), i == Bounties ? 168 : 120)) return false;
+                const auto title = ReadString(*address);
+                const auto image = ReadString(*address + (i == Bounties ? 120 : 100));
+                const auto back = i == Bounties ? ReadString(*address + 140) : std::optional{std::string{}};
+                const auto details = i == Bestiary ? ReadBestiaryDetails(*address) : std::optional{std::string{}};
+                if (!title || !image || !back || !details) return false;
                 topics[i].push_back({nullptr, items[row].title.ToChar(), recency.GetNative(section.kind, id),
-                    QuestBook::DecodeNativeLines(items[row].content.ToChar()), id, row});
+                    QuestBook::DecodeNativeLines(items[row].content.ToChar()), id, *title, *details, *image, *back});
             }
         }
         return true;
@@ -856,33 +933,14 @@ public:
     }
 
     bool CloseAt(POINT p) const { return close.Hit(p); }
-    void UpdateNativeCard(zCMenu& menu) {
-        if (!std::exchange(cardPending, false) || !NativeTab()) return;
-        const auto& section = SectionFor(tab);
-        auto* source = FindNativeList(menu, section);
-        auto* global = FindInteger(section.selected);
-        if (!source || !global || gameScriptDepth != 0 || selected < 0
+    void UpdateNativeCard() {
+        if (!std::exchange(cardPending, false) || !NativeTab() || selected < 0
             || selected >= static_cast<int>(topics[tab].size())) return;
-        const int row = topics[tab][selected].nativeRow;
-        if (row < 0 || row >= source->m_list.GetNumInList()) return;
-        const int function = FindScriptFunction(section.update, zPAR_TYPE_VOID, {});
-        if (function < 0) return;
-
-        int previous = 0;
-        global->GetValue(previous, 0);
-        global->SetValue(row, 0);
-        parser->CallFunc(function);
-        nativeTitle = MenuText(menu, section.title);
-        nativeDetails = QuestBook::DecodeNativeLines(MenuText(menu, section.details));
-        auto image = ViewerTexture(menu, section.image);
-        auto background = tab == Bounties ? ViewerTexture(menu, section.back) : std::string{};
-        global->SetValue(previous, 0);
-        if (previous != row && previous >= 0 && previous < source->m_list.GetNumInList()) {
-            parser->CallFunc(function);
-        }
-
-        cardImage = CardTexture(image);
-        cardBack = CardTexture(background);
+        const auto& card = topics[tab][selected];
+        nativeTitle = card.nativeTitle;
+        nativeDetails = card.nativeDetails;
+        cardImage = CardTexture(card.nativeImage);
+        cardBack = CardTexture(card.nativeBack);
         ReflowText();
         dirty = true;
     }
@@ -1090,7 +1148,7 @@ public:
             return;
         }
         if (click) panel.Click(*click);
-        if (archolos) panel.UpdateNativeCard(menu);
+        if (archolos) panel.UpdateNativeCard();
         if (const auto wheel = ScreenPoint(client, events.wheelPosition); wheel && events.wheel) {
             panel.Wheel(*wheel, events.wheel);
         }
@@ -1144,7 +1202,7 @@ auto ClearLogHook = Union::CreateHook(
 void __fastcall ClearLog(oCLogManager* manager) {
     if (worldTransitionDepth) recency.ClearClassic();
     else recency.Clear();
-    nativeEvents = {};
+    observer.Reset(worldTransitionDepth != 0);
     ClearLogHook(manager);
 }
 
@@ -1155,35 +1213,19 @@ auto UnarchiveLogHook = Union::CreateHook(
 void __fastcall UnarchiveLog(oCLogManager* manager, zCArchiver& source) {
     ScopedDepth restore(restoreDepth);
     recency.Clear();
-    nativeEvents = {};
+    observer.Reset(false);
     UnarchiveLogHook(manager, source);
 }
 
-// The NoTR 2.6 engine binds Log_SetTopicStatus to this cdecl external
-// (verified at its registration in DefineExternals). Snapshot around it:
-// do not pop VM arguments a second time and never overwrite game status.
-int __cdecl SetTopicStatus();
-auto SetTopicStatusHook = Union::CreateHook(
-    reinterpret_cast<void*>(0x006E3F10), &SetTopicStatus, Union::HookType::Hook_Detours);
+void __fastcall LoadNewGame(oCGame*, void*, int, const zSTRING&);
+auto LoadNewGameHook = Union::CreateHook(
+    SIGNATURE_OF(&oCGame::LoadGame), &LoadNewGame, Union::HookType::Hook_Detours);
 
-int __cdecl SetTopicStatus() {
-    if (restoreDepth) return SetTopicStatusHook();
-    using State = decltype(oCLogTopic::m_enuStatus);
-    std::vector<std::pair<const oCLogTopic*, State>> before;
-    const auto& list = oCLogManager::GetLogManager().m_lstTopics;
-    for (auto* node = list.GetNextInList(); node; node = node->GetNextInList()) {
-        const auto* topic = node->GetData();
-        if (topic && topic->m_enuSection == oCLogTopic::zELogSection_Missions) {
-            before.emplace_back(topic, topic->m_enuStatus);
-        }
-    }
-    const int result = SetTopicStatusHook();
-    // Engine external changes a status in place, never creates/deletes topics.
-    for (const auto& [topic, old] : before) {
-        const auto now = GetCategory(*topic);
-        if (now && *now != Notes) recency.RecordStatus(topic, old, topic->m_enuStatus);
-    }
-    return result;
+void __fastcall LoadNewGame(oCGame* game, void* edx, int slot, const zSTRING& world) {
+    ScopedDepth restore(restoreDepth);
+    recency.Clear();
+    observer.Reset(false);
+    LoadNewGameHook(game, edx, slot, world);
 }
 
 void __fastcall LoadSave(oCGame*, void*, int, int);
@@ -1198,97 +1240,18 @@ void __fastcall LoadSave(oCGame* game, void* edx, int slot, int loadGlobals) {
     }
     ScopedDepth restore(restoreDepth);
     recency.Clear();
-    nativeEvents = {};
+    observer.Reset(false);
     LoadSaveHook(game, edx, slot, loadGlobals);
-    PrimeRestoredNative();
 }
 
-void __fastcall ExecuteScript(zCParser*, void*, int);
+// NoTR's regular engine Render entry, not Daedalus or Ikarus bytecode.
+void __fastcall WorldFrame(oCGame*, void*);
+auto WorldFrameHook = Union::CreateHook(
+    reinterpret_cast<void*>(0x006C86A0), &WorldFrame, Union::HookType::Hook_Detours);
 
-// Patch only the single E8 used by Daedalus's BL instruction. The executable's
-// original function must remain intact: Ikarus installs a SEH handler by
-// writing to DoStack+3. Detouring that prologue breaks the real Archolos VM.
-// Union's broad Hook_CallPatch redirects *all* references to a target; here
-// only the verified internal instruction is ours.
-class ScriptBranchObserver {
-    static constexpr std::uintptr_t site = 0x007924FF;
-    static constexpr std::array<unsigned char, 5> original{0xE8, 0x5C, 0xF4, 0xFF, 0xFF};
-    std::array<unsigned char, 5> replacement = original;
-    bool installed = false;
-
-    static bool Write(const std::array<unsigned char, 5>& bytes) {
-        auto* target = reinterpret_cast<void*>(site);
-        DWORD previous = 0;
-        if (!VirtualProtect(target, bytes.size(), PAGE_EXECUTE_READWRITE, &previous)) return false;
-        std::memcpy(target, bytes.data(), bytes.size());
-        FlushInstructionCache(GetCurrentProcess(), target, bytes.size());
-        DWORD ignored = 0;
-        VirtualProtect(target, bytes.size(), previous, &ignored);
-        return true;
-    }
-
-public:
-    ScriptBranchObserver() {
-        // mov eax,[esp+54h]; push eax; mov ecx,ebp; call DoStack; push ebx
-        constexpr unsigned char known[]{0x8B, 0x44, 0x24, 0x54, 0x50, 0x8B, 0xCD,
-                                       0xE8, 0x5C, 0xF4, 0xFF, 0xFF, 0x53};
-        const auto* probe = reinterpret_cast<const void*>(site - 7);
-        if (!Union::HookProvider::CanHookThisSpace() || !ReadableRange(probe, sizeof known)
-            || std::memcmp(probe, known, sizeof known) != 0) return;
-        static_assert(sizeof(std::uintptr_t) == 4, "NoTR engine call is x86");
-        const auto relative = reinterpret_cast<std::uintptr_t>(&ExecuteScript) - (site + 5);
-        std::memcpy(replacement.data() + 1, &relative, sizeof relative);
-        installed = Write(replacement);
-    }
-
-    bool IsInstalled() const {
-        return installed && std::memcmp(reinterpret_cast<const void*>(site),
-                                        replacement.data(), replacement.size()) == 0;
-    }
-
-    ~ScriptBranchObserver() {
-        if (IsInstalled()) Write(original);
-    }
-};
-ScriptBranchObserver scriptBranchObserver;
-
-bool NativeObserverAvailable() { return scriptBranchObserver.IsInstalled(); }
-
-void __fastcall ExecuteScript(zCParser* scripts, void*, int pc) {
-    if (scripts != parser || !scripts->compiled || !scripts->stack.stack) {
-        scripts->DoStack(pc);
-        return;
-    }
-    ScopedDepth executing(gameScriptDepth);
-    if (restoreDepth) {
-        scripts->DoStack(pc);
-        return;
-    }
-    nativeEvents.Resolve(*scripts);
-    // Observe real script events, not an enumeration of what's in a save.
-    // The local (last int parameter) belongs to this function and survives
-    // return. No nested parser::CallFunc or VM stack manipulation here.
-    const NativeEvents::Callback* callback = nullptr;
-    const NativeSection* section = nullptr;
-    auto revision = QuestBook::NativeRevision::Discovered;
-    if (pc == nativeEvents.bestiary.address) {
-        callback = &nativeEvents.bestiary;
-        section = &bestiarySection;
-    } else if (pc == nativeEvents.bountyBegin.address) {
-        callback = &nativeEvents.bountyBegin;
-        section = &bountySection;
-    } else if (pc == nativeEvents.bountyReady.address) {
-        callback = &nativeEvents.bountyReady;
-        section = &bountySection;
-        revision = QuestBook::NativeRevision::Ready;
-    }
-    auto* instance = callback ? callback->instance : nullptr;
-    scripts->DoStack(pc);
-    if (instance) {
-        int id = 0;
-        instance->GetValue(id, 0);
-        if (IsNativeInstance(id, *section)) recency.RecordNative(section->kind, id, revision);
-    }
+void __fastcall WorldFrame(oCGame* game, void* edx) {
+    WorldFrameHook(game, edx);
+    observer.Sample(game);
 }
 
 void __fastcall ShowJournal(oCLogScreen*, void*);
@@ -1300,6 +1263,7 @@ void __fastcall ShowJournal(oCLogScreen* self, void* edx) {
         ShowJournalHook(self, edx);
         return;
     }
+    observer.Sample(ogame, true);
     JournalSession journal(*self->m_pLogMenu);
     activeJournal = &journal;
     ShowJournalHook(self, edx);

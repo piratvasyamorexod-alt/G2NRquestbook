@@ -1,0 +1,7 @@
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../src/Plugin.ipp" plugin)
+foreach(forbidden "CallFunc(" "DoStack" "ScriptBranchObserver" "0x007924FF" "VirtualProtect(" "SetTopicStatusHook")
+  string(FIND "${plugin}" "${forbidden}" found)
+  if(NOT found EQUAL -1)
+    message(FATAL_ERROR "The journal must not intercept or execute Daedalus: ${forbidden}")
+  endif()
+endforeach()
