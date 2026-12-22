@@ -16,7 +16,7 @@ using namespace G2NRQuickSave;
 State rotation;
 PhysicalPress uPress;
 HWINEVENTHOOK focusWatcher = nullptr;
-MenuVisit loadVisit;
+MenuVisit saveLoadVisit;
 fs::path activeProfile;
 
 HWND ActiveGameWindow() {
@@ -29,7 +29,7 @@ bool HasForeground() {
 }
 
 void Log(const std::string& message) {
-    OutputDebugStringA(("G2NRQuickSave 0.1.1: " + message + "\n").c_str());
+    OutputDebugStringA(("G2NRQuickSave 0.1.2: " + message + "\n").c_str());
 }
 
 void CALLBACK TrackFocus(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
@@ -308,7 +308,7 @@ void PressU(CGameManager* manager) {
     const auto target = std::find_if(visible.begin(), visible.end(), [&](const auto& s) { return s.state.id == *id; });
     if (target == visible.end() || target->state.kind == Slot::Kind::Unknown) return;
 
-    rotation.Begin(*id);
+    rotation.Begin(*id, LatestOrdinarySave(slots, rotation.checkpoint, rotation.pending));
     // Exactly the stock F5 operation, with an ordinary slot instead of 0:
     // screenshot + named slot + world/globals + native and Union callbacks.
     // Includes Archolos' save gate, PermMem, and other plugins' sidecars.
@@ -339,7 +339,8 @@ void __cdecl PollQuickSaveInput() {
     const bool downBefore = zinput && (zinput->KeyPressed(KEY_U) || PhysicalUDown());
     const bool blockedBefore = zCMenu::GetActive() || (downBefore && !CanAskNative(gameMan));
     PollQuickSaveInputHook();
-    if (!gameMan || zCMenu::GetActive() != gameMan->menu_load_savegame) loadVisit.Reset();
+    if (!gameMan || (zCMenu::GetActive() != gameMan->menu_load_savegame
+        && zCMenu::GetActive() != gameMan->menu_save_savegame)) saveLoadVisit.Reset();
     if (!zinput || !HasForeground()) {
         uPress.Invalidate();
         return;
@@ -351,8 +352,8 @@ void __cdecl PollQuickSaveInput() {
         && !ogame->inLoadSaveGame && !ogame->loadNextLevel) {
         announced = true;
         Log("plugin mounted; native input is running");
-        if (focusWatcher) Notify("QuickSave 0.1.1: U");
-        else Notify("QuickSave 0.1.1: U unavailable (focus tracking)");
+        if (focusWatcher) Notify("QuickSave 0.1.2: U");
+        else Notify("QuickSave 0.1.2: U unavailable (focus tracking)");
     }
     if (!focusWatcher) return;
 
@@ -368,78 +369,87 @@ void __cdecl PollQuickSaveInput() {
     try {
         PressU(gameMan);
     } catch (const std::exception&) {
-        if (rotation.busy) rotation.Finish(GetTickCount64(), rotation.pending.value_or(-1), {}, {});
+        if (rotation.busy && rotation.pending) rotation.Finish(GetTickCount64(), rotation.pending->id, {}, {});
         Report("could not inspect or verify save");
     }
 }
 
-void SelectLatestLoadSlot(oCMenuSavegame* menu) {
-    if (!menu || menu->mode != oCMenuSavegame::LOAD || !gameMan
-        || menu != gameMan->menu_load_savegame || zCMenu::GetActive() != menu || !menu->m_screenInitDone
+void SelectInitialSlot(oCMenuSavegame* menu, bool load) {
+    const auto* expected = gameMan ? (load ? gameMan->menu_load_savegame : gameMan->menu_save_savegame) : nullptr;
+    const char* command = load ? "SAVEGAME_LOAD" : "SAVEGAME_SAVE";
+    if (!menu || menu != expected || menu->mode != (load ? oCMenuSavegame::LOAD : oCMenuSavegame::SAVE)
+        || zCMenu::GetActive() != menu || !menu->m_screenInitDone
         || !menu->savegameManager || menu->savegameManager != gameMan->savegameManager
         || !menu->savegameManager->initialized || menu->m_listItems.GetNum() > MAX_ITEMS) return;
     const auto root = SaveProfile();
-    if (root.empty()) { Log("load menu: active save folder not found"); return; }
+    if (root.empty()) { Log("save/load menu: active save folder not found"); return; }
     auto& saves = *menu->savegameManager;
+    const auto retry = root == activeProfile ? rotation.pending : std::nullopt;
     std::vector<Slot> candidates;
     std::vector<zCMenuItem*> items;
-    // At ScreenInit return the engine has built the real rows and applied
-    // save compatibility checks. No assumptions about slot count or index.
+    // The engine has built the real rows and applied save compatibility
+    // checks. SAVE doesn't see the engine quick slot; LOAD only sees it
+    // where it is genuinely present and usable in the active menu.
     for (int i = 0; i < menu->m_listItems.GetNum(); ++i) {
         auto* item = menu->m_listItems[i];
         if (!item || !item->GetIsVisible() || !item->GetIsSelectable()
-            || !AllowedByOption(*item) || !HasSlotCommand(*item, "SAVEGAME_LOAD")) continue;
+            || !AllowedByOption(*item) || !HasSlotCommand(*item, command)) continue;
         const int id = menu->GetMenuItemSlotNr(item);
-        if (id < 0 || id >= saves.infoList.GetNum()) continue;
+        if (id < (load ? 0 : 1) || id >= saves.infoList.GetNum()) continue;
         auto* info = saves.GetSavegame(id);
-        if (!info || info->m_SlotNr != id || info->m_notCompatible || !info->DoesSavegameExist()) continue;
+        if (!info || info->m_SlotNr != id || (load && (info->m_notCompatible || !info->DoesSavegameExist()))) continue;
         const auto directory = NativeSlotPath(saves, root, id);
         if (directory.empty()) continue;
         auto slot = InspectSlot(directory, id, *info);
-        if (slot.kind == Slot::Kind::Saved) {
-            candidates.push_back(std::move(slot));
-            items.push_back(item);
-        }
+        if (load && (slot.kind != Slot::Kind::Saved
+            || (retry && retry->id == id && retry->rejected && slot.stamp == *retry->rejected))) continue;
+        candidates.push_back(std::move(slot));
+        items.push_back(item);
     }
     const auto previous = menu->GetSelectedSlot();
-    const auto latest = LatestSavedSlot(candidates, previous);
-    if (!latest) { Log("load menu: no complete compatible native slots"); return; }
-    if (*latest == previous) { Log("load menu: already on the newest slot"); return; }
+    const auto chosen = load ? LatestSavedSlot(candidates, previous) : NextSlot(candidates,
+        root == activeProfile ? rotation.checkpoint : ReadCheckpoint(root), retry, false);
+    if (!chosen) { Log(load ? "load menu: no complete compatible native slots" : "save menu: no safe next slot"); return; }
     const auto pos = std::find_if(candidates.begin(), candidates.end(),
-        [&](const auto& slot) { return slot.id == *latest; });
+        [&](const auto& slot) { return slot.id == *chosen; });
     if (pos == candidates.end()) return;
     auto* item = items[static_cast<std::size_t>(pos - candidates.begin())];
+    const int currentIndex = menu->m_mainSel;
+    if (*chosen == previous && currentIndex >= 0 && currentIndex < menu->m_listItems.GetNum()
+        && menu->m_listItems[currentIndex] == item) return;
     if (!menu->SetActiveItem(item)) return;
-    // GetNumberOfActiveItem returns an ordinal among selectable entries,
-    // not the raw list index. SetActiveItem has set m_mainSel natively.
+    // GetNumberOfActiveItem returns an ordinal within selectable entries.
+    // Instead use the real row index set by the native SetActiveItem.
     const int index = menu->m_mainSel;
     if (index < 0 || index >= menu->m_listItems.GetNum() || menu->m_listItems[index] != item
-        || menu->GetMenuItemSlotNr(item) != *latest) return;
-    // Mirror native oCMenuSavegame::HandleEvent's selection bookkeeping and
-    // preview refresh. No synthetic keys, command, or Read_Savegame call.
+        || menu->GetMenuItemSlotNr(item) != *chosen) return;
+    // Match native menu navigation, including the preview. Neither select
+    // path calls Enter, modifies a title, loads a save or writes a save.
     menu->m_selSlotItemIndex = index;
-    menu->m_selSlot = *latest;
+    menu->m_selSlot = *chosen;
     menu->HandleSlotChange(previous);
-    Log("load menu: highlighted slot " + std::to_string(*latest));
+    Log(std::string(load ? "load menu: latest slot " : "save menu: next slot ") + std::to_string(*chosen));
 }
 
-void __fastcall LoadMenuFrame(zCMenu*, void*, int);
-auto LoadMenuFrameHook = Union::CreateHook(
-    SIGNATURE_OF(&zCMenu::HandleFrame), &LoadMenuFrame, Union::HookType::Hook_Detours);
+void __fastcall SaveLoadMenuFrame(zCMenu*, void*, int);
+auto SaveLoadMenuFrameHook = Union::CreateHook(
+    SIGNATURE_OF(&zCMenu::HandleFrame), &SaveLoadMenuFrame, Union::HookType::Hook_Detours);
 
-void __fastcall LoadMenuFrame(zCMenu* menu, void* edx, int render) {
-    const bool load = gameMan && menu == gameMan->menu_load_savegame && zCMenu::GetActive() == menu;
-    if (loadVisit.First(load ? menu : nullptr)) {
-        // ScreenInit and Activate (including zGamePad's own selection)
-        // have both returned. Select once before this frame dispatches input.
+void __fastcall SaveLoadMenuFrame(zCMenu* menu, void* edx, int render) {
+    const bool active = gameMan && zCMenu::GetActive() == menu;
+    const bool load = active && menu == gameMan->menu_load_savegame;
+    const bool save = active && menu == gameMan->menu_save_savegame;
+    if (saveLoadVisit.First((load || save) ? menu : nullptr)) {
+        // ScreenInit and Activate (including other menu plugins) have both
+        // returned. Select once before this frame dispatches user input.
         try {
-            SelectLatestLoadSlot(gameMan->menu_load_savegame);
+            SelectInitialSlot(load ? gameMan->menu_load_savegame : gameMan->menu_save_savegame, load);
         } catch (const std::exception&) {
-            Log("load menu: could not inspect save files");
+            Log("save/load menu: could not inspect save files");
         }
     }
-    LoadMenuFrameHook(menu, edx, render);
-    if (load && (menu->m_exitState != zCMenu::NONE || zCMenu::GetActive() != menu)) loadVisit.Reset();
+    SaveLoadMenuFrameHook(menu, edx, render);
+    if ((load || save) && (menu->m_exitState != zCMenu::NONE || zCMenu::GetActive() != menu)) saveLoadVisit.Reset();
 }
 
 } // namespace

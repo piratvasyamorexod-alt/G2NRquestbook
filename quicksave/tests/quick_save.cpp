@@ -19,14 +19,20 @@ int main() {
     CHECK(NextSlot(some, {}, {}) == 4); // after newest existing normal save
     const std::vector<Slot> full{{1,K::Saved,a},{2,K::Saved,b},{3,K::Saved,c}};
     CHECK(NextSlot(full, {}, {}) == 1); // wraps and overwrites ordinary slot
-    CHECK(NextSlot(full, Checkpoint{1,a}, {}) == 2); // unrelated manual save doesn't move an active cursor
-    CHECK(NextSlot(full, Checkpoint{1,b}, {}) == 1); // manually replaced checkpoint -> reseed from disk
+    CHECK(NextSlot(full, Checkpoint{1,a}, {}) == 1); // newest manual save overrides older U cursor
+    CHECK(NextSlot(full, Checkpoint{1,b}, {}) == 1); // stale checkpoint does not replace newer archives
+    CHECK(NextSlot({{3,K::Saved,a},{1,K::Saved,a},{2,K::Empty,{}}}, Checkpoint{1,a}) == 2); // tie goes to exact verified U
+    CHECK(NextSlot({{19,K::Empty,{}},{20,K::Saved,c},{1,K::Empty,{}},{0,K::Saved,stamp(400)}}) == 1);
+    CHECK(NextSlot({{8,K::Empty,{}},{3,K::Saved,b},{4,K::Empty,{}},{1,K::Empty,{}}}) == 4); // by actual slot number
+    CHECK(NextSlot({{0,K::Saved,c},{1,K::Empty,{}},{2,K::Empty,{}}}) == 1);
+    CHECK(!NextSlot({{0,K::Saved,c}}));
     const std::vector<Slot> gaps{{2,K::Empty,{}},{4,K::Saved,b},{7,K::Empty,{}}};
     CHECK(NextSlot(gaps, {}, {}) == 7); // use visible menu slots, not max or sequential guessed IDs
-    CHECK(NextSlot(gaps, {}, 2) == 2); // retry failed slot
+    CHECK(NextSlot(gaps, {}, PendingWrite{2,Checkpoint{4,b},{}}) == 2); // retry failed slot if same anchor
+    CHECK(NextSlot(gaps, {}, PendingWrite{2,Checkpoint{4,b},{}}, false) == 7); // manual opens normally
     const std::vector<Slot> unknown{{1,K::Unknown,{}},{2,K::Saved,b}};
     CHECK(NextSlot(unknown, {}, {}) == std::nullopt); // corrupted/unreadable isn't empty
-    CHECK(NextSlot(unknown, {}, 1) == std::nullopt);
+    CHECK(NextSlot(unknown, {}, PendingWrite{1,Checkpoint{2,b},{}}) == std::nullopt);
 
     State state;
     CHECK(!state.CanStart(1000,false)); // held/repeated U has no fresh edge
@@ -34,7 +40,7 @@ int main() {
     state.Begin(1);
     CHECK(!state.CanStart(1010,true)); // nested input during native save
     CHECK(!state.Finish(1100,1,{},{})); // no files written
-    CHECK(state.pending == 1 && !state.checkpoint);
+    CHECK(state.pending && state.pending->id == 1 && !state.checkpoint);
     CHECK(!state.CanStart(1849,true) && state.CanStart(1850,true));
     state.Begin(1);
     CHECK(state.Finish(1900,1,{},a));
@@ -49,6 +55,18 @@ int main() {
     CHECK(NextSlot(full,state.checkpoint, state.pending) == 1);
     state.ChangeProfile({});
     CHECK(!state.checkpoint && NextSlot(empty,state.checkpoint,state.pending) == 1);
+    const auto partial = SaveStamp{c.info,c.data,a.head};
+    state.Begin(2, Checkpoint{1,b});
+    CHECK(!state.Finish(2000,2,a,partial));
+    CHECK(state.pending && state.pending->rejected && *state.pending->rejected == partial);
+    const std::vector<Slot> failed{{2,K::Saved,partial},{3,K::Empty,{}},{1,K::Saved,b}};
+    CHECK(NextSlot(failed, state.checkpoint, state.pending) == 2);
+    CHECK(NextSlot(failed, state.checkpoint, state.pending, false) == 2);
+    const std::vector<Slot> manualAfterFailure{{2,K::Saved,partial},{3,K::Saved,c},{4,K::Empty,{}},{1,K::Saved,b}};
+    CHECK(NextSlot(manualAfterFailure, state.checkpoint, state.pending) == 4);
+    CHECK(NextSlot(manualAfterFailure, state.checkpoint, state.pending, false) == 4);
+    const std::vector<Slot> manualInFailedSlot{{2,K::Saved,stamp(350)},{3,K::Empty,{}},{1,K::Saved,b}};
+    CHECK(NextSlot(manualInFailedSlot, state.checkpoint, state.pending) == 3);
 
     CHECK(LatestSavedSlot(empty, 1) == std::nullopt);
     CHECK(LatestSavedSlot({{19,K::Saved,a},{3,K::Saved,c},{20,K::Saved,b}}, 19) == 3);

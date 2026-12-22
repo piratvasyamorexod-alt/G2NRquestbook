@@ -83,36 +83,56 @@ struct Checkpoint {
     SaveStamp stamp;
 };
 
-inline std::optional<int> NextSlot(const std::vector<Slot>& menuOrder,
-                                   const std::optional<Checkpoint>& checkpoint,
-                                   std::optional<int> pending) {
-    if (menuOrder.empty()) return std::nullopt;
-    const auto find = [&](int id) {
-        return std::find_if(menuOrder.begin(), menuOrder.end(), [=](const Slot& s) { return s.id == id; });
-    };
-    if (pending) {
-        const auto retry = find(*pending);
-        // Keep a failed attempt on exactly the same slot. If a partial write
-        // made the slot unreadable, stop rather than rotate past it.
-        if (retry != menuOrder.end())
-            return retry->kind == Slot::Kind::Unknown ? std::nullopt : pending;
+struct PendingWrite {
+    int id;
+    std::optional<Checkpoint> priorLatest;
+    std::optional<SaveStamp> rejected;
+};
+
+inline std::optional<Checkpoint> LatestOrdinarySave(const std::vector<Slot>& slots,
+                                                     const std::optional<Checkpoint>& tiePreference,
+                                                     const std::optional<PendingWrite>& pending = {}) {
+    const Slot* best = nullptr;
+    for (const auto& slot : slots) {
+        if (slot.id <= 0 || slot.kind != Slot::Kind::Saved || !slot.stamp.Complete()) continue;
+        if (pending && pending->id == slot.id && pending->rejected
+            && slot.stamp == *pending->rejected) continue;
+        const bool prefer = tiePreference && slot.id == tiePreference->id && slot.stamp == tiePreference->stamp;
+        if (!best || NewerOnDisk(slot.stamp, best->stamp)
+            || (!NewerOnDisk(best->stamp, slot.stamp) && prefer)) best = &slot;
     }
-    auto anchor = menuOrder.end();
-    if (checkpoint) {
-        const auto i = find(checkpoint->id);
-        if (i != menuOrder.end() && i->kind == Slot::Kind::Saved && i->stamp == checkpoint->stamp) anchor = i;
+    return best ? std::optional<Checkpoint>{Checkpoint{best->id, best->stamp}} : std::nullopt;
+}
+
+inline std::optional<int> NextSlot(const std::vector<Slot>& slots,
+                                   const std::optional<Checkpoint>& checkpoint = {},
+                                   const std::optional<PendingWrite>& pending = {},
+                                   bool retryFailed = true) {
+    const auto anchor = LatestOrdinarySave(slots, checkpoint, pending);
+
+    // Stay on the same target after an unverified U write. If the player
+    // has since made a newer, complete manual save, its slot now anchors
+    // the ring instead. Opening the manual menu never retries a write.
+    const bool newerManual = anchor && pending && (!pending->priorLatest
+        || NewerOnDisk(anchor->stamp, pending->priorLatest->stamp));
+    if (retryFailed && pending && !newerManual) {
+        auto slot = std::find_if(slots.begin(), slots.end(),
+            [&](const Slot& s) { return s.id > 0 && s.id == pending->id; });
+        if (slot != slots.end()) return slot->kind != Slot::Kind::Unknown
+            ? std::optional<int>{slot->id} : std::nullopt;
     }
-    if (anchor == menuOrder.end()) {
-        for (auto i = menuOrder.begin(); i != menuOrder.end(); ++i)
-            if (i->kind == Slot::Kind::Saved
-                && (anchor == menuOrder.end() || !NewerOnDisk(anchor->stamp, i->stamp)))
-                anchor = i;
+    const Slot* first = nullptr;
+    const Slot* next = nullptr;
+    for (const auto& slot : slots) {
+        if (slot.id <= 0) continue;
+        if (!first || slot.id < first->id) first = &slot;
+        if (anchor && slot.id > anchor->id && (!next || slot.id < next->id)) next = &slot;
     }
-    auto next = anchor == menuOrder.end() ? menuOrder.begin() : anchor + 1;
-    if (next == menuOrder.end()) next = menuOrder.begin();
+    if (!next) next = first;
     // A corrupted or inaccessible slot is not an empty slot. Never overwrite
-    // it automatically; manual Save remains available.
-    return next->kind == Slot::Kind::Unknown ? std::nullopt : std::optional<int>{next->id};
+    // it automatically or move the manual selection onto it.
+    if (!next || next->kind == Slot::Kind::Unknown) return std::nullopt;
+    return next->id;
 }
 
 class PhysicalPress {
@@ -139,18 +159,26 @@ public:
 
 struct State {
     std::optional<Checkpoint> checkpoint;
-    std::optional<int> pending;
+    std::optional<PendingWrite> pending;
     std::uint64_t nextAllowed = 0;
     bool busy = false;
 
     bool CanStart(std::uint64_t now, bool freshPress) const {
         return freshPress && !busy && now >= nextAllowed;
     }
-    void Begin(int id) { pending = id; busy = true; }
+    void Begin(int id, std::optional<Checkpoint> priorLatest = {}) {
+        auto rejected = pending && pending->id == id ? pending->rejected : std::nullopt;
+        pending = PendingWrite{id, priorLatest, rejected};
+        busy = true;
+    }
     bool Finish(std::uint64_t now, int id, const SaveStamp& before, const SaveStamp& after) {
         busy = false;
         nextAllowed = now + 750;
-        if (pending != id || !VerifiedWrite(before, after)) return false;
+        if (!pending || pending->id != id) return false;
+        if (!VerifiedWrite(before, after)) {
+            if (after.Complete() && !(after == before)) pending->rejected = after;
+            return false;
+        }
         checkpoint = Checkpoint{id, after};
         pending.reset();
         return true;
