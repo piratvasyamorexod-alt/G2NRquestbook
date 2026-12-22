@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.21)
+project(G2NRQuickSaveTests LANGUAGES CXX)
+enable_testing()
+add_executable(quick-save quick_save.cpp)
+target_include_directories(quick-save PRIVATE ../src)
+target_compile_features(quick-save PRIVATE cxx_std_17)
+add_test(NAME quick-save COMMAND quick-save)

@@ -1,0 +1,58 @@
+#include "quick_save.hpp"
+#include <iostream>
+
+using namespace G2NRQuickSave;
+
+#define CHECK(x) do { if (!(x)) { std::cerr << "line " << __LINE__ << ": " #x "\n"; return 1; } } while (false)
+
+constexpr SaveStamp stamp(std::uint64_t time) {
+    return {{time, 123}, {time, 320}, {time, 5}};
+}
+
+int main() {
+    using K = Slot::Kind;
+    const auto a = stamp(100), b = stamp(200), c = stamp(300);
+    const std::vector<Slot> empty{{1,K::Empty,{}},{2,K::Empty,{}},{3,K::Empty,{}}};
+    CHECK(NextSlot(empty, {}, {}) == 1);
+    CHECK(NextSlot({}, {}, {}) == std::nullopt);
+    const std::vector<Slot> some{{1,K::Saved,a},{2,K::Empty,{}},{3,K::Saved,b},{4,K::Empty,{}}};
+    CHECK(NextSlot(some, {}, {}) == 4); // after newest existing normal save
+    const std::vector<Slot> full{{1,K::Saved,a},{2,K::Saved,b},{3,K::Saved,c}};
+    CHECK(NextSlot(full, {}, {}) == 1); // wraps and overwrites ordinary slot
+    CHECK(NextSlot(full, Checkpoint{1,a}, {}) == 2); // unrelated manual save doesn't move an active cursor
+    CHECK(NextSlot(full, Checkpoint{1,b}, {}) == 1); // manually replaced checkpoint -> reseed from disk
+    const std::vector<Slot> gaps{{2,K::Empty,{}},{4,K::Saved,b},{7,K::Empty,{}}};
+    CHECK(NextSlot(gaps, {}, {}) == 7); // use visible menu slots, not max or sequential guessed IDs
+    CHECK(NextSlot(gaps, {}, 2) == 2); // retry failed slot
+    const std::vector<Slot> unknown{{1,K::Unknown,{}},{2,K::Saved,b}};
+    CHECK(NextSlot(unknown, {}, {}) == std::nullopt); // corrupted/unreadable isn't empty
+    CHECK(NextSlot(unknown, {}, 1) == std::nullopt);
+
+    State state;
+    CHECK(!state.CanStart(1000,false)); // held/repeated U has no fresh edge
+    CHECK(state.CanStart(1000,true));
+    state.Begin(1);
+    CHECK(!state.CanStart(1010,true)); // nested input during native save
+    CHECK(!state.Finish(1100,1,{},{})); // no files written
+    CHECK(state.pending == 1 && !state.checkpoint);
+    CHECK(!state.CanStart(1849,true) && state.CanStart(1850,true));
+    state.Begin(1);
+    CHECK(state.Finish(1900,1,{},a));
+    CHECK(!state.pending && state.checkpoint && state.checkpoint->id == 1);
+    CHECK(!VerifiedWrite(a,a)); // stale files
+    CHECK(!VerifiedWrite(a,{b.info,a.data,b.head})); // only metadata changed
+    CHECK(!VerifiedWrite(a,{b.info,b.data,{}})); // missing native world header
+    CHECK(VerifiedWrite(a,b)); // ordinary overwriting works
+    state.ChangeProfile(Checkpoint{3,c});
+    CHECK(!state.pending && state.checkpoint->id == 3 && state.CanStart(0,true));
+    CHECK(NextSlot(full,state.checkpoint, state.pending) == 1);
+    state.ChangeProfile({});
+    CHECK(!state.checkpoint && NextSlot(empty,state.checkpoint,state.pending) == 1);
+
+    CHECK(HasKey("1600", 22));
+    CHECK(HasKey("19001600", 22));
+    CHECK(!HasKey("0016",22));
+    CHECK(!HasKey("Z600",22));
+    CHECK(!HasKey("1900",22));
+    return 0;
+}
