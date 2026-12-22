@@ -251,6 +251,8 @@ bool IsNativeInstance(int index, const NativeSection& section) {
 
 enum class MenuSchema { Classic, NativeCards, UnrecognizedNative };
 
+bool NativeObserverAvailable();
+
 MenuSchema DetectSchema(zCMenu& menu) {
     const bool nativeItems = FindMenuItem(menu, bestiarySection.selector)
         || FindMenuItem(menu, bountySection.selector)
@@ -258,7 +260,7 @@ MenuSchema DetectSchema(zCMenu& menu) {
     if (!nativeItems) return MenuSchema::Classic;
     // Do not replace a modded journal we cannot represent. In particular,
     // a bare reference to a Bestiary or Bounty menu item is not a capability.
-    if (!parser || !parser->compiled || gameScriptDepth != 0
+    if (!NativeObserverAvailable() || !parser || !parser->compiled || gameScriptDepth != 0
         || !FindInteger("BOUNTYLOGCOMPLETEDCOUNT")
         || FindScriptFunction("GETPTR", zPAR_TYPE_INT, {zPAR_TYPE_INT}) < 0
         || FindScriptFunction("GETINST", zPAR_TYPE_INT, {zPAR_TYPE_INT}) < 0) {
@@ -377,7 +379,7 @@ std::optional<int> BoundBountyFlag(int instance, const char* field) {
 }
 
 void PrimeRestoredNative() {
-    if (!parser || !parser->compiled || gameScriptDepth != 0) return;
+    if (!NativeObserverAvailable() || !parser || !parser->compiled || gameScriptDepth != 0) return;
     const int getPtr = FindScriptFunction("GETPTR", zPAR_TYPE_INT, {zPAR_TYPE_INT});
     if (getPtr < 0) return;
     nativeEvents.Resolve(*parser);
@@ -1202,17 +1204,64 @@ void __fastcall LoadSave(oCGame* game, void* edx, int slot, int loadGlobals) {
 }
 
 void __fastcall ExecuteScript(zCParser*, void*, int);
-auto ExecuteScriptHook = Union::CreateHook(
-    SIGNATURE_OF(&zCParser::DoStack), &ExecuteScript, Union::HookType::Hook_Detours);
 
-void __fastcall ExecuteScript(zCParser* scripts, void* edx, int pc) {
+// Patch only the single E8 used by Daedalus's BL instruction. The executable's
+// original function must remain intact: Ikarus installs a SEH handler by
+// writing to DoStack+3. Detouring that prologue breaks the real Archolos VM.
+// Union's broad Hook_CallPatch redirects *all* references to a target; here
+// only the verified internal instruction is ours.
+class ScriptBranchObserver {
+    static constexpr std::uintptr_t site = 0x007924FF;
+    static constexpr std::array<unsigned char, 5> original{0xE8, 0x5C, 0xF4, 0xFF, 0xFF};
+    std::array<unsigned char, 5> replacement = original;
+    bool installed = false;
+
+    static bool Write(const std::array<unsigned char, 5>& bytes) {
+        auto* target = reinterpret_cast<void*>(site);
+        DWORD previous = 0;
+        if (!VirtualProtect(target, bytes.size(), PAGE_EXECUTE_READWRITE, &previous)) return false;
+        std::memcpy(target, bytes.data(), bytes.size());
+        FlushInstructionCache(GetCurrentProcess(), target, bytes.size());
+        DWORD ignored = 0;
+        VirtualProtect(target, bytes.size(), previous, &ignored);
+        return true;
+    }
+
+public:
+    ScriptBranchObserver() {
+        // mov eax,[esp+54h]; push eax; mov ecx,ebp; call DoStack; push ebx
+        constexpr unsigned char known[]{0x8B, 0x44, 0x24, 0x54, 0x50, 0x8B, 0xCD,
+                                       0xE8, 0x5C, 0xF4, 0xFF, 0xFF, 0x53};
+        const auto* probe = reinterpret_cast<const void*>(site - 7);
+        if (!Union::HookProvider::CanHookThisSpace() || !ReadableRange(probe, sizeof known)
+            || std::memcmp(probe, known, sizeof known) != 0) return;
+        static_assert(sizeof(std::uintptr_t) == 4, "NoTR engine call is x86");
+        const auto relative = reinterpret_cast<std::uintptr_t>(&ExecuteScript) - (site + 5);
+        std::memcpy(replacement.data() + 1, &relative, sizeof relative);
+        installed = Write(replacement);
+    }
+
+    bool IsInstalled() const {
+        return installed && std::memcmp(reinterpret_cast<const void*>(site),
+                                        replacement.data(), replacement.size()) == 0;
+    }
+
+    ~ScriptBranchObserver() {
+        if (IsInstalled()) Write(original);
+    }
+};
+ScriptBranchObserver scriptBranchObserver;
+
+bool NativeObserverAvailable() { return scriptBranchObserver.IsInstalled(); }
+
+void __fastcall ExecuteScript(zCParser* scripts, void*, int pc) {
     if (scripts != parser || !scripts->compiled || !scripts->stack.stack) {
-        ExecuteScriptHook(scripts, edx, pc);
+        scripts->DoStack(pc);
         return;
     }
     ScopedDepth executing(gameScriptDepth);
     if (restoreDepth) {
-        ExecuteScriptHook(scripts, edx, pc);
+        scripts->DoStack(pc);
         return;
     }
     nativeEvents.Resolve(*scripts);
@@ -1234,7 +1283,7 @@ void __fastcall ExecuteScript(zCParser* scripts, void* edx, int pc) {
         revision = QuestBook::NativeRevision::Ready;
     }
     auto* instance = callback ? callback->instance : nullptr;
-    ExecuteScriptHook(scripts, edx, pc);
+    scripts->DoStack(pc);
     if (instance) {
         int id = 0;
         instance->GetValue(id, 0);
