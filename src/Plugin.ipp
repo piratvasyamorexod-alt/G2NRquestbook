@@ -1,6 +1,7 @@
 ﻿#include "log_list.hpp"
 #include "journal_input.hpp"
 #include "archolos_text.hpp"
+#include "bounty_layout.hpp"
 #include "log_recency.hpp"
 #include "native_snapshot.hpp"
 #include "mouse_win32.hpp"
@@ -516,7 +517,8 @@ class JournalPanel : public zCView {
     std::vector<std::string> entryLines;
     std::vector<std::pair<Box, unsigned long>> marks;
     std::array<Box, CategoryCount> tabs;
-    Box bounds, close, list, reading, listTrack, textTrack, cardRect;
+    Box bounds, close, list, reading, listTrack, textTrack, cardRect, bountyArtRect;
+    int textWrapWidth = 0;
     std::array<bool, CategoryCount> available{};
     std::unique_ptr<zCView> cardImage, cardBack;
     std::string nativeTitle, nativeDetails;
@@ -665,13 +667,20 @@ class JournalPanel : public zCView {
         AddRule({bar.x + bar.width / 2 - 1, y, 3, thumb}, bronze);
     }
 
-    void ReflowText() {
+    void InvalidateText() {
+        textWrapWidth = 0;
+        entryLines.clear();
+    }
+
+    void ReflowText(int width) {
+        textWrapWidth = width;
         entryLines.clear();
         const auto& items = topics[tab];
         if (items.empty()) return;
         if (NativeTab()) {
-            if (!nativeDetails.empty()) entryLines = Wrap(nativeDetails, reading.width);
-            auto description = Wrap(items[selected].nativeText, reading.width);
+            const int wrapWidth = tab == Bounties ? (std::max)(1, width - 12) : width;
+            if (!nativeDetails.empty()) entryLines = Wrap(nativeDetails, wrapWidth);
+            auto description = Wrap(items[selected].nativeText, wrapWidth);
             if (!entryLines.empty() && !description.empty()) entryLines.emplace_back();
             entryLines.insert(entryLines.end(), std::make_move_iterator(description.begin()),
                               std::make_move_iterator(description.end()));
@@ -682,8 +691,8 @@ class JournalPanel : public zCView {
             const auto* entry = node->GetData();
             if (!entry) continue;
             QuestBook::AppendClassicLogEntry(entryLines, entry->m_strDescription.ToChar(),
-                archolos && tab == Notes, [this](std::string text) {
-                    return Wrap(std::move(text), (std::max)(1, reading.width - 12));
+                archolos && tab == Notes, [this, width](std::string text) {
+                    return Wrap(std::move(text), (std::max)(1, width - 12));
                 });
         }
     }
@@ -733,7 +742,13 @@ class JournalPanel : public zCView {
         const int startY = tabs[0].Bottom() + inset / 2;
         const int footer = bounds.Bottom() - inset / 2 - line;
         const int x = bounds.x + inset, right = bounds.Right() - inset;
-        const int split = bounds.x + bounds.width * 43 / 100;
+        QuestBook::CardSize bountyTexture;
+        if (tab == Bounties && cardImage) {
+            const auto info = cardImage->backTex->GetTextureInfo();
+            bountyTexture = {static_cast<int>(info.sizeX), static_cast<int>(info.sizeY)};
+        }
+        const int split = bounds.x + bounds.width *
+            QuestBook::BountyListSplit(bounds.width, line, bountyTexture.Available()) / 100;
         const auto& items = topics[tab];
         const int count = static_cast<int>(items.size());
 
@@ -742,6 +757,7 @@ class JournalPanel : public zCView {
         Text(x, footer, Label(L"Стрелки — выбор   PgUp/PgDn — текст", "Arrows: select   PgUp/PgDn: read"),
              right - x, muted);
         cardRect = {};
+        bountyArtRect = {};
         const int listRight = split - 9;
         auto countLabel = Label(L"Записи", "Entries") + "  " + std::to_string(count);
         if (tab == Bounties && available[tab]) {
@@ -778,25 +794,38 @@ class JournalPanel : public zCView {
         }
         AddRule({bodyX, y, reading.width, 1});
         y += 6;
-        if (NativeTab() && (cardImage || cardBack)) {
+        int textX = bodyX;
+        if (tab == Bounties) {
+            const auto layout = QuestBook::LayoutBounty({reading.width, reading.Bottom() - y},
+                line, bountyTexture, cardBack != nullptr);
+            if (layout.art.Available()) {
+                cardRect = {bodyX + layout.paperX, y + layout.paperY, layout.paper.width, layout.paper.height};
+                bountyArtRect = {cardRect.x + layout.padding, cardRect.y + layout.padding,
+                    layout.art.width, layout.art.height};
+                textX += layout.textX;
+                y += layout.textY;
+            }
+        } else if (NativeTab() && (cardImage || cardBack)) {
             const int remaining = reading.Bottom() - y;
             const int cardHeight = (std::min)(remaining / 3, 5 * line);
             if (cardHeight >= line) {
-                const int cardWidth = (std::min)(reading.width, cardHeight * (tab == Bounties ? 4 : 2) / 2);
+                const int cardWidth = (std::min)(reading.width, cardHeight);
                 cardRect = {reading.x + (reading.width - cardWidth) / 2, y, cardWidth, cardHeight};
                 y += cardHeight + 5;
             }
         }
+        const int textWidth = reading.Right() - textX;
+        if (textWrapWidth != textWidth) ReflowText(textWidth);
         textRows = (std::max)(0, (reading.Bottom() - y) / line);
         const int entries = static_cast<int>(entryLines.size());
         textTop = std::clamp(textTop, 0, (std::max)(0, entries - textRows));
         textTrack = {reading.Right() - 9, y, 9, textRows * line};
         SpanBar(textTrack, entries, textRows, textTop);
         if (!entries && textRows > 0) {
-            Text(bodyX, y, Label(L"Текст записи пока пуст", "No text yet"), reading.width, muted);
+            Text(textX, y, Label(L"Текст записи пока пуст", "No text yet"), textWidth, muted);
         }
         for (int i = textTop; i < entries && i < textTop + textRows; ++i) {
-            Text(bodyX, y, entryLines[i], reading.width - 12);
+            Text(textX, y, entryLines[i], textWidth - 12);
             y += line;
         }
     }
@@ -809,7 +838,7 @@ class JournalPanel : public zCView {
             selected = next;
             textTop = 0;
             QueueCard();
-            ReflowText();
+            InvalidateText();
         }
         if (acknowledge && items[selected].activity.unread) {
             if (NativeTab()) recency.ReadNative(SectionFor(tab).kind, items[selected].nativeInstance);
@@ -827,7 +856,7 @@ class JournalPanel : public zCView {
         tab = next;
         selected = listTop = textTop = 0;
         QueueCard();
-        ReflowText();
+        InvalidateText();
         dirty = true;
     }
 
@@ -918,9 +947,6 @@ public:
             Place(*this, next);
             inset = std::clamp(height / 32, 12, 27);
             line = (std::max)(12, GetFont()->GetFontY()) + 4;
-            // Paint once to get the text pane width before wrapping its contents.
-            Paint();
-            ReflowText();
             dirty = true;
         }
         if (std::exchange(dirty, false)) Paint();
@@ -935,8 +961,8 @@ public:
         nativeTitle = card.nativeTitle;
         nativeDetails = card.nativeDetails;
         cardImage = CardTexture(card.nativeImage);
-        cardBack = CardTexture(card.nativeBack);
-        ReflowText();
+        cardBack = tab != Bounties || cardImage ? CardTexture(card.nativeBack) : nullptr;
+        InvalidateText();
         dirty = true;
     }
     void UpdateHover(std::optional<POINT> p) { closeHovered = p && CloseAt(*p); }
@@ -1017,7 +1043,10 @@ public:
                 Place(*cardBack, cardRect);
                 cardBack->Blit();
             }
-            if (cardImage) {
+            if (cardImage && tab == Bounties && bountyArtRect.width > 0) {
+                Place(*cardImage, bountyArtRect);
+                cardImage->Blit();
+            } else if (cardImage && tab != Bounties) {
                 const auto info = cardImage->backTex->GetTextureInfo();
                 const int width = info.sizeX > 0 && info.sizeY > 0
                     ? (std::min)(cardRect.width, MulDiv(cardRect.height, info.sizeX, info.sizeY)) : cardRect.width;

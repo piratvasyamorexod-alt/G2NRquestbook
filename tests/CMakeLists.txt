@@ -31,3 +31,7 @@ add_test(NAME no-native-vm-hook COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST
 add_executable(journal-input journal_input.cpp)
 target_compile_features(journal-input PRIVATE cxx_std_17)
 add_test(NAME journal-input COMMAND journal-input)
+
+add_executable(bounty-layout bounty_layout.cpp)
+target_compile_features(bounty-layout PRIVATE cxx_std_17)
+add_test(NAME bounty-layout COMMAND bounty-layout)
